@@ -20,6 +20,10 @@ from . import net
 
 ATTRIBUTION_TOOLS = ["Hyros", "Triple Whale", "Northbeam", "DataFast"]
 
+GENERIC_SIGNAL_WORDS = frozenset(("states", "united", "operates", "including", "located",
+                                  "based", "across", "within", "offers", "provides", "business",
+                                  "businesses", "company", "companies", "services", "solutions"))
+
 TOOL_NEEDLES = {
     "Shopify": ["shopify"], "WooCommerce": ["woocommerce"], "WordPress": ["wp-content", "wordpress"],
     "Webflow": ["webflow"], "Wix": ["wix.com"], "Squarespace": ["squarespace"],
@@ -947,8 +951,9 @@ def _why(company, card, tools, now, pain_reasons=None):
     for word in view["signals"]["words"]:
         if len(bits) >= 3:
             break
-        if len(word) >= 5 and fold(word) in folded and not any(word.lower() in b.lower() for b in bits):
-            bits.append("your job results list " + word.lower() + " too")
+        if (len(word) >= 5 and word.lower() not in GENERIC_SIGNAL_WORDS
+                and fold(word) in folded and not any(word.lower() in b.lower() for b in bits)):
+            bits.append("their site mentions " + word.lower())
     for reason in pain_reasons or []:
         if len(bits) >= 3:
             break

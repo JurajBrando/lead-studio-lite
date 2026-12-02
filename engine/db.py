@@ -379,6 +379,12 @@ CREATE TABLE IF NOT EXISTS radar_leads (
 );
 CREATE INDEX IF NOT EXISTS idx_radar_leads_work ON radar_leads(offer_id, status, rank);
 CREATE INDEX IF NOT EXISTS idx_radar_leads_lead ON radar_leads(lead_id);
+CREATE TABLE IF NOT EXISTS army_source_contacts (
+    id INTEGER PRIMARY KEY, offer_id INTEGER NOT NULL, lead_id INTEGER NOT NULL,
+    domain TEXT NOT NULL, company TEXT, email TEXT NOT NULL, why TEXT, profile TEXT,
+    status TEXT NOT NULL DEFAULT 'waiting', UNIQUE(offer_id,lead_id)
+);
+CREATE INDEX IF NOT EXISTS idx_army_source_work ON army_source_contacts(offer_id,status,id);
 CREATE TABLE IF NOT EXISTS soldiers (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL,
@@ -562,6 +568,7 @@ def _migrate(c):
         "sequences": [("stats_json", "TEXT DEFAULT ''")],
         "replies": [("class", "TEXT DEFAULT ''"), ("classified_ts", "INTEGER DEFAULT 0"),
                     ("soldier_id", "INTEGER DEFAULT 0")],
+        "army_source_contacts": [("soldier_id", "INTEGER DEFAULT 0")],
         "mailboxes": [("auth_type", "TEXT DEFAULT 'password'"),
                       ("source", "TEXT DEFAULT ''"),
                       ("last_test_ts", "INTEGER DEFAULT 0"),

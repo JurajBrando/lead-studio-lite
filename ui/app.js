@@ -11,6 +11,9 @@
                         company_size: '', location: '', technologies: '', source: '' },
              facets: null, showFilters: false },
     selection: new Set(),
+    find: { domain: '', offer: '', offers: null, brief: null, read: null, db: null,
+            items: [], total: 0, took: 0, offset: 0, busy: false, error: '', searched: false,
+            scan: null, verify: null, recover: null, auto: null },
     inboxFilter: 'all',
     signalKind: '',
     offers: [],
@@ -190,6 +193,97 @@
     button.classList.toggle('primary', active > 0);
   }
 
+  var LEAD_FILTER_FIELDS = {
+    'f-country': 'country', 'f-source': 'source', 'f-size': 'company_size',
+    'f-location': 'location', 'f-title': 'title', 'f-industry': 'industry',
+    'f-must': 'must_industry', 'f-tech': 'technologies'
+  };
+  var leadTicker = null;
+  var leadStatusTimer = null;
+
+  // What the panel shows: applied filters with the not-yet-applied edits on top, so typing
+  // survives a re-render (opening the panel, sorting, a job finishing).
+  function leadFilterPending(f) {
+    var merged = {}, key;
+    for (key in (f || {})) merged[key] = f[key];
+    for (key in (state.leads.pending || {})) merged[key] = state.leads.pending[key];
+    return merged;
+  }
+
+  function leadPendingCount() {
+    var q = state.leads;
+    var n = 0;
+    Object.keys(q.pending || {}).forEach(function (key) {
+      if (String(q.pending[key] || '') !== String((q.filters || {})[key] || '')) n += 1;
+    });
+    return n;
+  }
+
+  function paintLeadFilterDirty() {
+    var button = $('#lead-apply-filters');
+    var hint = $('#lead-apply-hint');
+    var n = leadPendingCount();
+    if (button) {
+      button.classList.toggle('primary', n > 0);
+      button.textContent = n > 0 ? 'Apply filters (' + n + ')' : 'Apply filters';
+    }
+    if (hint) {
+      hint.textContent = n > 0
+        ? n + ' change' + (n === 1 ? '' : 's') + ' waiting - a comma separates several values.'
+        : 'A comma separates several values. The list updates when you press Apply.';
+    }
+  }
+
+  function applyLeadFilters() {
+    var q = state.leads;
+    var pending = q.pending || {};
+    Object.keys(pending).forEach(function (key) { q.filters[key] = pending[key]; });
+    q.pending = {};
+    q.page = 1;
+    state.selection.clear();
+    paintLeadFilterDirty();
+    leadFilterBadge();
+    loadLeads();
+  }
+
+  function leadProgressStart() {
+    var bar = $('#lead-progress');
+    var status = $('#lead-load-status');
+    if (bar) {
+      bar.hidden = false;
+      bar.classList.add('running');
+    }
+    if (!status) return;
+    var started = Date.now();
+    status.textContent = 'Searching the contacts...';
+    clearInterval(leadTicker);
+    leadTicker = setInterval(function () {
+      var el = $('#lead-load-status');
+      if (!el) return;
+      var seconds = (Date.now() - started) / 1000;
+      el.textContent = 'Searching the contacts... ' +
+        (seconds >= 10 ? seconds.toFixed(0) : seconds.toFixed(1)) + ' s';
+    }, 250);
+  }
+
+  function leadProgressStop(message) {
+    clearInterval(leadTicker);
+    leadTicker = null;
+    var bar = $('#lead-progress');
+    if (bar) {
+      bar.hidden = true;
+      bar.classList.remove('running');
+    }
+    var status = $('#lead-load-status');
+    if (!status) return;
+    status.textContent = message || '';
+    clearTimeout(leadStatusTimer);
+    if (message) leadStatusTimer = setTimeout(function () {
+      var el = $('#lead-load-status');
+      if (el && el.textContent === message) el.textContent = '';
+    }, 9000);
+  }
+
   function loadLeads() {
     var q = state.leads;
     var f = q.filters || {};
@@ -198,7 +292,16 @@
     LEAD_FILTER_KEYS.forEach(function (key) {
       if (f[key]) qs += '&' + key + '=' + encodeURIComponent(f[key]);
     });
+    q.seq = (q.seq || 0) + 1;
+    var seq = q.seq;
+    var started = Date.now();
+    leadProgressStart();
     return call('/api/leads' + qs).then(function (res) {
+      if (seq !== q.seq) return res;      // a slower, older search finished late: ignore it
+      leadProgressStop(res.ok
+        ? num(res.total) + ' contact' + (res.total === 1 ? '' : 's') + ' match in ' +
+          ((Date.now() - started) / 1000).toFixed(2) + ' s'
+        : (res.error || 'The search failed'));
       if (res.ok) {
         state.leads.items = res.leads;
         state.leads.total = res.total;
@@ -209,7 +312,7 @@
         if (totalEl) totalEl.textContent = num(res.total) + ' contacts in this workspace.';
         leadFilterBadge();
       }
-      if (state.view !== 'leads') return;
+      if (state.view !== 'leads') return res;
       var box = $('#lead-table');
       if (box) {
         box.innerHTML = leadsTableHtml();
@@ -217,6 +320,7 @@
       } else {
         render();
       }
+      return res;
     });
   }
 
@@ -274,7 +378,7 @@
     { v: 'radar', n: 1, label: 'Research', hint: 'the offer' },
     { v: 'leads', n: 2, label: 'Companies', hint: 'people + emails' },
     { v: 'sequences', n: 3, label: 'Campaign', hint: 'the emails' },
-    { v: 'army', n: 4, label: 'Send', hint: 'the army' },
+    { v: 'army', n: 4, label: 'Send', hint: 'personal agents' },
     { v: 'inbox', n: 5, label: 'Replies', hint: 'and bookings' }
   ];
 
@@ -288,10 +392,14 @@
 
   function render() {
     var d = state.data;
-    if (!d) return;
+    if (!d) {
+      if (state.view !== 'find') return;
+      d = {};
+    }
     var view = $('#view');
     var html = '';
     if (state.view === 'dashboard') html = viewDashboard(d);
+    else if (state.view === 'find') html = viewFind(d);
     else if (state.view === 'results') html = viewResults(d);
     else if (state.view === 'leads') html = viewLeads(d);
     else if (state.view === 'domains') html = viewDomains(d);
@@ -491,8 +599,11 @@
       leadFilterField('Technologies - any of', 'f-tech', f.technologies,
                       'e.g. shopify, wordpress') +
       '</div>' +
-      '<div class="toolbar" style="margin:12px 0 0"><span class="small dim">Filters apply as you ' +
-      'type. A comma separates several values.</span><div class="spacer" style="flex:1"></div>' +
+      '<div class="toolbar" style="margin:12px 0 0">' +
+      '<button class="btn primary" id="lead-apply-filters">Apply filters</button>' +
+      '<span class="small dim" id="lead-apply-hint">A comma separates several values. ' +
+      'The list updates when you press Apply.</span>' +
+      '<div class="spacer" style="flex:1"></div>' +
       '<button class="btn sm ghost" data-act="lead-clear">Clear filters</button></div>';
   }
 
@@ -531,6 +642,36 @@
     });
   }
 
+  function bareDomainsModal() {
+    openModal({
+      title: 'Bare domains',
+      subtitle: 'Rows that hold a domain and nothing else - export them, then clear them out',
+      wide: true,
+      body: '<div class="small dim">These are the leads with no email, no company, no website ' +
+        'and no phone behind them - only a domain. They cannot start a conversation, but the ' +
+        'domain is what an enrichment pass outside the app wants. The export writes one line ' +
+        'per domain and changes nothing: a CSV has a hits column (how many rows carried that ' +
+        'domain), a TXT is just the domains. Export and delete writes the whole file first and ' +
+        'removes the rows only once it is complete; they are kept in the quarantine whole, so ' +
+        '"Allow them back" returns them.</div>' +
+        '<div class="toolbar" style="margin:14px 0 0">' +
+        '<button class="btn sm" data-act="lead-bare" data-fmt="csv" data-remove="0">Export to CSV</button>' +
+        '<button class="btn sm" data-act="lead-bare" data-fmt="txt" data-remove="0">Export to TXT</button>' +
+        '<div class="spacer" style="flex:1"></div>' +
+        '<button class="btn sm danger" data-act="lead-bare" data-fmt="csv" data-remove="1">Export and delete</button>' +
+        '</div>' +
+        '<label class="small dim" style="display:flex;gap:8px;align-items:center;margin-top:10px">' +
+        '<input type="checkbox" id="bare-keep" checked> keep a copy in the quarantine, so ' +
+        'Allow them back returns them (clear it when disk is short - then they are gone for good)</label>' +
+        '<div data-live="leads_bare"></div>' +
+        '<div class="small dim mt">The file lands in data/bare_domains/ and shows up on the ' +
+        'Results tab. Run the export once to see the count and the file, then run it with ' +
+        'delete. A cancelled run leaves the list as it was, and a run that runs low on disk ' +
+        'stops before it fills the drive.</div>',
+      onMount: function () { paintJobLive(); }
+    });
+  }
+
   function osmModal() {
     var found = state.osm || {};
     openModal({
@@ -555,6 +696,253 @@
         '<div class="small dim mt">Data &copy; OpenStreetMap contributors, ODbL. Emailing people ' +
         'found this way is your GDPR call.</div>'
     });
+  }
+
+  // ---- find clients: a domain in, the companies that need it out
+  function findChips(list, act) {
+    return (list || []).map(function (v) {
+      return '<span class="chip" data-act="' + act + '" data-v="' + h(v) +
+        '" title="Click to remove">' + h(v) + ' &times;</span>';
+    }).join('');
+  }
+
+  function viewFind(d) {
+    var f = state.find;
+    var db = f.db || {};
+    var html = pageHead('Find clients',
+      'Pick what you sell. It shows the companies stored on this computer that already ' +
+      'fit that offer - or paste a website and it works the profile out for you.',
+      (f.brief || f.offer) ? '<button class="btn" data-act="find-reset">Start over</button>' : '');
+
+    if (db.exists === false) {
+      return html + '<div class="callout"><strong>The company database is not there.</strong> ' +
+        'Put icp_exports.duckdb in <span class="mono">data/icp_exports/</span>, then reopen this page.' +
+        '<div class="small dim" style="margin-top:6px">' + h(db.path || '') + '</div></div>';
+    }
+
+    html += '<div class="card">' +
+      '<div class="card-head"><h2><span class="step-chip">1</span>What you sell</h2>' +
+      '<div class="spacer"></div><span class="small dim">' + num(db.rows || 0) + ' rows - ' +
+      num(db.domains || 0) + ' companies' + (db.size_gb ? ' - ' + db.size_gb + ' GB' : '') + '</span></div>' +
+      findOffers(f) +
+      '<div class="find-or">or read a website</div>' +
+      '<div class="row"><div class="field grow"><label>Domain</label>' +
+      '<input id="find-domain" placeholder="yourcompany.com" autocomplete="off" value="' + h(f.domain) + '"></div>' +
+      '<div style="align-self:flex-end"><button class="btn" data-act="find-run"' +
+      (f.busy ? ' disabled' : '') + '>' + (f.busy ? 'Working...' : 'Read the site') +
+      '</button></div></div>';
+    if (f.error) html += '<div class="small err" style="margin-top:8px">' + h(f.error) + '</div>';
+    html += '</div>';
+
+    if (f.offer) {
+      var o = findOffer(f, f.offer);
+      html += '<div class="card" style="margin-top:14px">' +
+        '<div class="card-head"><h2><span class="step-chip">2</span>' + h(f.offer) + '</h2>' +
+        '<div class="spacer"></div><span class="badge green">matched to this offer</span></div>' +
+        (o && o.description ? '<div class="small" style="margin-bottom:10px">' + h(o.description) + '</div>' : '') +
+        '<div class="row"><div class="field"><label>Company size</label><select id="find-size">' +
+        [['', 'Any size'], ['small', 'Small (1-50)'], ['mid', 'Mid (50-500)'], ['large', 'Large (500+)']]
+          .map(function (x) {
+            return '<option value="' + x[0] + '"' + ((f.brief.size || '') === x[0] ? ' selected' : '') +
+              '>' + x[1] + '</option>';
+          }).join('') + '</select></div>' +
+        '<div class="field grow"><label>Country (blank = worldwide)</label>' +
+        '<input id="find-country" placeholder="e.g. United States" value="' + h(f.brief.country || '') + '"></div></div>' +
+        '<div class="toolbar"><button class="btn primary" data-act="find-search"' +
+        (f.busy ? ' disabled' : '') + '>' + (f.busy ? 'Searching...' : 'Find the leads') + '</button>' +
+        '<span class="small dim">' + (f.searched ? num(f.total) + ' companies match' : '') + '</span></div>' +
+        '<div class="toolbar find-actions">' +
+        '<button class="btn sm" data-act="find-scan"' +
+        (f.scan && f.scan.status === 'running' ? ' disabled' : '') + '>' +
+        (f.scan && f.scan.status === 'running' ? 'Scanning...' : 'Scan files for leads') + '</button>' +
+        '<button class="btn sm" data-act="find-verify"' + (f.items.length ? '' : ' disabled') + '>' +
+        (f.verify && f.verify.busy ? 'Verifying...' : 'Verify emails') + '</button>' +
+        '<button class="btn sm primary" data-act="find-auto"' + (f.items.length ? '' : ' disabled') +
+        '>Start the automatic system</button>' +
+        '<span class="small dim">Scan any CSV, Excel, JSON, Parquet, DuckDB or SQLite file for this offer.</span>' +
+        '</div>' + findFlowStrip(f) + '</div>';
+
+      if (f.searched) html += findTable(f);
+      return html;
+    }
+
+    if (!f.brief) {
+      return html + '<div class="empty" style="margin-top:18px"><div class="big">Pick one above.</div>' +
+        '<p class="small dim">Every offer in Radar already has its buyers scored in this database. ' +
+        'Click an offer to see the companies that fit it, with the contact and the reason.</p></div>';
+    }
+
+    var b = f.brief;
+    html += '<div class="card" style="margin-top:14px">' +
+      '<div class="card-head"><h2><span class="step-chip">2</span>Who needs it</h2><div class="spacer"></div>' +
+      '<span class="badge ' + (b.source === 'llm' ? 'green' : 'grey') + '">' +
+      (b.source === 'llm' ? 'written by your LLM' : 'drafted from the site') + '</span></div>' +
+      '<div class="small" style="margin-bottom:10px">' +
+      h(b.summary || 'No description on the site - describe the product yourself.') + '</div>' +
+      '<div class="field"><label>Buyer industries - click one to remove</label><div class="merge-chips">' +
+      (findChips(b.industries, 'find-del-ind') || '<span class="small dim">none yet - add one below</span>') + '</div>' +
+      '<div class="row" style="margin-top:8px"><input id="find-industry" class="grow" ' +
+      'placeholder="add an industry, e.g. real estate" autocomplete="off">' +
+      '<button class="btn sm shrink" data-act="find-add-ind">Add</button></div></div>' +
+      '<div class="field"><label>Contact roles - the titles it looks for</label><div class="merge-chips">' +
+      (findChips(b.roles, 'find-del-role') || '<span class="small dim">any</span>') + '</div></div>' +
+      '<div class="row"><div class="field"><label>Company size</label><select id="find-size">' +
+      [['', 'Any size'], ['small', 'Small (1-50)'], ['mid', 'Mid (50-500)'], ['large', 'Large (500+)']]
+        .map(function (o) {
+          return '<option value="' + o[0] + '"' + ((b.size || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+        }).join('') + '</select></div>' +
+      '<div class="field grow"><label>Country (blank = worldwide)</label>' +
+      '<input id="find-country" placeholder="e.g. United States" value="' + h(b.country || '') + '"></div></div>' +
+      '<div class="field"><label>Narrow it down - words that appear on a buyer\'s own site</label>' +
+      '<div class="merge-chips">' + (findChips(b.keywords, 'find-del-kw') || '<span class="small dim">none</span>') + '</div>' +
+      '<div class="row" style="margin-top:8px"><input id="find-kw" class="grow" ' +
+      'placeholder="add a word, e.g. survey" autocomplete="off">' +
+      '<button class="btn sm shrink" data-act="find-add-kw">Add</button></div></div>' +
+      '<div class="toolbar"><button class="btn primary" data-act="find-search"' +
+      (f.busy ? ' disabled' : '') + '>' + (f.busy ? 'Searching...' : 'Search the database') + '</button>' +
+      '<span class="small dim">' +
+      (!(b.industries || []).length && !(b.keywords || []).length
+        ? 'Add an industry or a word first'
+        : (f.searched ? num(f.total) + ' companies match' : '')) + '</span></div></div>';
+
+    if (!f.searched) return html;
+    return html + findTable(f);
+  }
+
+  function findOffers(f) {
+    var list = f.offers || [];
+    if (!list.length) return '<div class="small dim">Reading your offers...</div>';
+    return '<div class="find-offers">' + list.map(function (o) {
+      return '<button class="find-offer' + (f.offer === o.name ? ' on' : '') +
+        '" data-act="find-offer" data-v="' + h(o.name) + '">' +
+        '<span class="find-offer-name">' + h(o.name) + '</span>' +
+        '<span class="find-offer-n">' + (o.in_db ? num(o.qualified) + ' leads fit' : 'not in the database') +
+        '</span></button>';
+    }).join('') + '</div>';
+  }
+
+  function findOffer(f, name) {
+    var list = f.offers || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === name) return list[i];
+    }
+    return null;
+  }
+
+  function findTable(f) {
+    var html = '<div class="card" style="margin-top:14px;padding:0">' +
+      '<div class="toolbar" style="padding:12px 14px;margin:0;border-bottom:1px solid var(--line);flex-wrap:wrap;gap:8px">' +
+      '<h2 style="margin:0;font-size:15px"><span class="step-chip">3</span>Companies</h2>' +
+      '<span class="small dim">' + num(f.total) + ' match - showing ' + f.items.length +
+      ' - ' + num(f.took) + ' ms</span><div class="spacer"></div>' +
+      '<button class="btn sm" data-act="find-import"' + (f.items.length ? '' : ' disabled') +
+      '>Add these to Leads</button>' +
+      (f.offset + f.items.length < f.total ? '<button class="btn sm" data-act="find-more">More</button>' : '') +
+      '</div>';
+    if (!f.items.length) {
+      return html + '<div class="empty"><div class="big">No company matched</div>' +
+        '<p class="small dim">Remove a filter, or widen the size.</p></div></div>';
+    }
+    html += '<div class="table-wrap"><table><thead><tr><th>Company</th><th>Industry</th>' +
+      '<th>Size</th><th>Country</th><th>Contact</th><th>Why it fits</th></tr></thead><tbody>' +
+      f.items.map(function (it) {
+        return '<tr><td><div class="t-email">' +
+          (it.rank ? '<span class="fit-rank" title="Fit score">' + it.rank.toFixed(1) + '</span>' : '') +
+          h(it.company) + '</div>' +
+          '<div class="t-sub"><a href="' + h(it.website) + '" target="_blank" rel="noopener">' +
+          h(it.domain) + '</a></div></td>' +
+          '<td class="small">' + h(it.industry || '-') + '</td>' +
+          '<td class="small">' + h(findSize(it.company_size)) + '</td>' +
+          '<td class="small">' + h(it.country || '-') + '</td>' +
+          '<td><div class="t-email">' + h(it.contact || '-') + '</div>' +
+          '<div class="t-sub">' + h(it.title || '') + '</div>' +
+          (it.email ? '<div class="t-sub mono">' + h(it.email) + '</div>' : '') +
+          (it.verify_status ? '<div class="t-sub" title="' + h(it.verify_detail || '') + '">' +
+            verifyBadge(it.verify_status) + '</div>' : '') + '</td>' +
+          '<td class="small find-why"><span title="' + h(it.why || '') + '">' +
+          h(it.why || '') + '</span>' +
+          (it.blockers ? '<span class="blocker">' + h(it.blockers) + '</span>' : '') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+    return html + '</div>';
+  }
+
+  function findSize(value) {
+    if (!value) return '-';
+    return /^[0-9]+$/.test(value) ? num(value) + ' emp' : value;
+  }
+
+  function findVerifyActions(f) {
+    var valid = 0, invalid = 0, missing = 0;
+    (f.items || []).forEach(function (it) {
+      if (it.verify_status === 'valid') valid++;
+      if (it.verify_status === 'invalid') invalid++;
+      if (!it.email) missing++;
+    });
+    var need = invalid + missing;
+    var r = f.recover || {};
+    var html = '<div class="find-flow">' +
+      '<span class="small dim">Work the verified list:</span>' +
+      '<button class="btn sm primary" data-act="find-send-valid"' + (valid ? '' : ' disabled') +
+      '>Send ' + num(valid) + ' valid to the automatic system</button>' +
+      '<button class="btn sm" data-act="find-recover"' +
+      (need && r.status !== 'running' ? '' : ' disabled') + '>Find emails from websites (' +
+      num(need) + ')</button>';
+    if (r.status === 'running') {
+      html += '<span class="small dim">reading ' + num(r.checked || 0) + ' of ' +
+        num(r.total || need) + ' sites' + (r.stage ? ' - ' + h(r.stage) : '') + '</span>';
+    } else if (r.status === 'done') {
+      html += '<span class="small">recovered ' + num(r.found || 0) + ' of ' +
+        num(r.total || need) + (r.note ? ' - ' + h(r.note) : '') + '</span>';
+    } else if (r.status === 'error') {
+      html += '<span class="small err">' + h(r.error || 'The lookup failed.') + '</span>';
+    }
+    return html + '</div>';
+  }
+
+  function findFlowStrip(f) {
+    var out = '';
+    var s = f.scan;
+    if (s) {
+      out += '<div class="find-flow">' +
+        '<span class="badge ' + (s.status === 'done' ? 'green' : s.status === 'error' ? 'red' : 'amber') +
+        '">' + h(s.status === 'running' ? 'scanning' : s.status) + '</span>' +
+        '<span class="small">' + num(s.scanned || 0) + ' rows read - ' +
+        num(s.matched || 0) + ' leads found' +
+        (s.files && s.files.length ? ' in ' + s.files.length + ' file' + (s.files.length === 1 ? '' : 's') : '') +
+        (s.note ? ' - ' + h(s.note) : '') + (s.error ? ' - ' + h(s.error) : '') + '</span>' +
+        (s.status === 'running' ? '<span class="small dim">reading...</span>' : '') +
+        '</div>';
+    }
+    if (f.verify) {
+      out += '<div class="find-flow">' +
+        '<span class="badge ' + (f.verify.busy ? 'amber' : 'green') + '">' +
+        (f.verify.busy ? 'checking' : 'verified') + '</span>' +
+        '<span class="small">' + num(f.verify.valid || 0) + ' valid, ' +
+        num(f.verify.risky || 0) + ' risky, ' + num(f.verify.invalid || 0) + ' invalid</span></div>';
+      if (!f.verify.busy) out += findVerifyActions(f);
+    }
+    if (f.auto && f.auto.data) {
+      var a = f.auto.data;
+      var j = a.job || {};
+      var status = j.status || 'ready';
+      out += '<div class="find-flow auto">' +
+        '<span class="badge ' + (status === 'error' ? 'red' : status === 'running' ? 'amber' : 'green') +
+        '">' + h(status === 'running' ? (j.stage || 'starting') : status) + '</span>' +
+        '<span class="small">' + num((a.soldiers || []).length) + ' mailboxes - ' +
+        num((a.counts || {}).waiting || 0) + ' waiting - ' +
+        num((a.drafts || {}).pending || 0) + ' drafts - ' +
+        num((a.drafts || {}).approved || 0) + ' ready - ' +
+        num(a.sent || 0) + ' sent - ' + num(a.replies || 0) + ' replies</span>' +
+        (j.error ? '<span class="small err">' + h(j.error) + '</span>' : '') +
+        (j.tick && j.tick.notes && j.tick.notes.length
+          ? '<span class="small dim">' + h(j.tick.notes.join(' ')) + '</span>' : '') +
+        '<span class="small dim">' + (a.army && a.army.review_first
+          ? 'Drafts wait for review.' : 'Auto-send is on for all agents.') +
+        ' Replies are checked every 10 minutes.</span>' +
+        '<a class="btn sm ghost" href="#army">Open agents</a>' +
+        '<button class="btn sm ghost" data-act="find-auto-refresh">Refresh</button></div>';
+    }
+    return out;
   }
 
   function viewLeads(d) {
@@ -601,7 +989,10 @@
       '<button class="btn sm' + (active ? ' primary' : '') + '" id="lead-filter-toggle">Filters' +
       (active ? ' (' + active + ')' : '') + '</button>' +
       '<button class="btn sm" data-act="verify">Verify emails</button>' +
-      '</div>' + (q.showFilters ? leadFilterPanel(facets, f) : '') + '</div>';
+      '</div>' +
+      '<div class="lead-progress" id="lead-progress" hidden><div class="fill"></div></div>' +
+      '<div class="small dim" id="lead-load-status"></div>' +
+      (q.showFilters ? leadFilterPanel(facets, leadFilterPending(f)) : '') + '</div>';
 
     html += '<div id="lead-table" class="mt">' +
       ((state.leads.items && state.leads.items.length) ? leadsTableHtml() : '') + '</div>';
@@ -719,30 +1110,27 @@
       q.showFilters = !q.showFilters;
       render();
     };
-    var fields = {
-      'f-country': 'country', 'f-source': 'source', 'f-size': 'company_size',
-      'f-location': 'location', 'f-title': 'title', 'f-industry': 'industry',
-      'f-must': 'must_industry', 'f-tech': 'technologies'
-    };
-    Object.keys(fields).forEach(function (id) {
+    q.pending = q.pending || {};
+    Object.keys(LEAD_FILTER_FIELDS).forEach(function (id) {
       var el = $('#' + id);
       if (!el) return;
-      var key = fields[id];
-      var apply = function () {
-        q.filters[key] = el.value;
-        q.page = 1;
-        loadLeads();
+      var key = LEAD_FILTER_FIELDS[id];
+      var changed = function () {
+        q.pending[key] = el.value;
+        paintLeadFilterDirty();
       };
-      if (el.tagName === 'SELECT') {
-        el.onchange = apply;
-      } else {
-        var timer;
-        el.oninput = function () {
-          clearTimeout(timer);
-          timer = setTimeout(apply, 400);
-        };
-      }
+      el.oninput = changed;
+      el.onchange = changed;
+      el.onkeydown = function (event) {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          applyLeadFilters();
+        }
+      };
     });
+    var applyButton = $('#lead-apply-filters');
+    if (applyButton) applyButton.onclick = applyLeadFilters;
+    paintLeadFilterDirty();
     wireLeadTable();
   }
 
@@ -1504,7 +1892,7 @@
       state.running = live;
       state.leadRunning = live;
       paintJobLive();
-      if (before !== now && /leads_clean_all/.test(before + ',' + now)) {
+      if (before !== now && /leads_clean_all|leads_bare/.test(before + ',' + now)) {
         loadLeads();
       }
     });
@@ -2537,6 +2925,15 @@
   function mcpCard(d) {
     var list = d.mcp || [];
     var mr = d.manyreach || { counts: {} };
+    var ls = mr.leads_sync || {};
+    var leadsNote = !ls.page ? 'No walk yet.'
+      : num(ls.prospects || 0) + ' prospects read, ' + num(ls.added || 0) + ' new leads' +
+        (ls.complete ? ' - the whole CRM is in' : ' - stopped at page ' + num(ls.page));
+    var up = mr.uploads || {};
+    var uploadNote = !up.cursor ? 'Nothing uploaded yet.'
+      : num(up.uploaded || 0) + ' sent (' + num(up.inserted || 0) + ' new, ' +
+        num(up.updated || 0) + ' enriched)' +
+        (up.complete ? ' - all sent' : ' - stopped at ' + num(up.cursor));
     return '<div class="card mt" id="mcp-card"><div class="card-head"><h2>MCP connections</h2>' +
       '<div class="spacer"></div><span class="small dim">remote MCP servers this app calls</span></div>' +
       '<div class="small muted" style="margin-bottom:10px">Manyreach runs over its own MCP server ' +
@@ -2582,6 +2979,25 @@
       (((mr.counts || {}).senders || (mr.counts || {}).campaigns)
         ? '<button class="btn sm" data-act="mr-import">Put senders in Mailboxes, campaigns in Sequences</button>'
         : '') + '</div>' +
+      '<div class="sep"></div>' +
+      '<div class="small muted">The CRM\'s own prospect list, read straight from ' +
+      '<span class="mono">/api/v2/prospects</span> into Leads. Addresses already in Leads are ' +
+      'skipped, so running it again only brings in what is new.</div>' +
+      '<div class="toolbar" style="margin-bottom:0">' +
+      '<button class="btn primary" data-act="mr-leads"' + (mr.has_key ? '' : ' disabled') +
+      '>Read leads from Manyreach CRM</button>' +
+      '<span class="small dim">' + leadsNote + '</span></div>' +
+      '<div class="sep"></div>' +
+      '<div class="small muted">Send the other way: every lead with an email goes to the CRM\'s ' +
+      '<span class="mono">/api/v2/prospects/bulk</span>, 100 at a time. An address the CRM has ' +
+      'never seen is added; one it already holds is updated in place, so this both uploads and ' +
+      'enriches.</div>' +
+      '<div class="toolbar" style="margin-bottom:0">' +
+      '<button class="btn primary" data-act="mr-upload"' + (mr.has_key ? '' : ' disabled') +
+      '>Upload to Manyreach</button>' +
+      '<select id="mr-up-source"><option value="leads">from Leads</option>' +
+      '<option value="domains">from Domains</option></select>' +
+      '<span class="small dim">' + uploadNote + '</span></div>' +
       '<div class="sep"></div><div class="row">' +
       '<div class="field"><label>Add another MCP server</label>' +
       '<input type="text" id="mcp-name" placeholder="Instantly"></div>' +
@@ -3198,6 +3614,10 @@
       '<input type="text" id="set-sender" value="' + h(s.sender_name) + '" placeholder="e.g. Alex"></div>' +
       '<div class="field"><label>Company</label>' +
       '<input type="text" id="set-company" value="' + h(s.company_name) + '" placeholder="e.g. Acme Ltd"></div>' +
+      '<div class="field"><label>Signature</label>' +
+      '<textarea id="set-signature" rows="3" placeholder="Added under every email">' +
+      h(s.signature || '') + '</textarea>' +
+      '<div class="hint">Added above the unsubscribe line. Leave it blank to use your name and the sending address.</div></div>' +
       '<div class="field"><label>Contact email (sent in API user agents)</label>' +
       '<input type="text" id="set-contact" value="' + h(s.contact_email || '') + '" placeholder="you@company.com">' +
       '<div class="hint">Some public APIs ask automated clients to identify themselves. This is used only in the user agent.</div></div>' +
@@ -3301,8 +3721,400 @@
   }
 
   // ------------------------------------------------------------------ actions
+  function findSync() {
+    var f = state.find;
+    if (!f.brief) return;
+    var size = $('#find-size'), country = $('#find-country');
+    if (size) f.brief.size = size.value;
+    if (country) f.brief.country = country.value.trim();
+  }
+
+  function loadFindOffers() {
+    if (state.find.offers) return;
+    call('/api/find/offers').then(function (r) {
+      state.find.offers = r.ok ? (r.items || []) : [];
+      render();
+    });
+  }
+
+  function mergeFindItems(items) {
+    var f = state.find;
+    var seen = {};
+    (f.items || []).forEach(function (it) {
+      var key = (it.email || '').toLowerCase() || it.domain;
+      if (key) seen[key] = 1;
+    });
+    var added = 0;
+    (items || []).forEach(function (it) {
+      var key = (it.email || '').toLowerCase() || it.domain;
+      if (!key || seen[key]) return;
+      seen[key] = 1;
+      f.items.push(it);
+      added++;
+    });
+    f.searched = true;
+    if (!f.total || f.total < f.items.length) f.total = f.items.length;
+    return added;
+  }
+
+  function findItemKey(it) {
+    return ((it.email_old || it.email || '').toLowerCase() + '|' +
+      (it.domain || '').toLowerCase());
+  }
+
+  function mergeFindRecovered(updated) {
+    var f = state.find;
+    var index = {};
+    (f.items || []).forEach(function (it, i) { index[findItemKey(it)] = i; });
+    var changed = 0;
+    (updated || []).forEach(function (it) {
+      var at = index[findItemKey(it)];
+      if (at === undefined) return;
+      f.items[at] = it;
+      changed++;
+    });
+    var counts = { valid: 0, risky: 0, invalid: 0 };
+    (f.items || []).forEach(function (it) {
+      if (it.verify_status && counts[it.verify_status] !== undefined) {
+        counts[it.verify_status]++;
+      }
+    });
+    if (f.verify) {
+      f.verify = { busy: false, valid: counts.valid, risky: counts.risky,
+                   invalid: counts.invalid };
+    }
+    return changed;
+  }
+
+  function pollFindRecover(jobId) {
+    var f = state.find;
+    var offer = f.offer;
+    call('/api/find/recover/status?job_id=' + encodeURIComponent(jobId)).then(function (r) {
+      if (state.find !== f || f.offer !== offer) return;
+      if (!r.ok) {
+        f.recover = { status: 'error', error: r.error || 'Could not read the lookup.' };
+        render();
+        return;
+      }
+      if (r.status === 'running') {
+        f.recover = { status: 'running', checked: r.checked || 0, found: r.found || 0,
+                      total: r.total || 0, stage: r.stage || '' };
+        render();
+        setTimeout(function () { pollFindRecover(jobId); }, 2500);
+        return;
+      }
+      mergeFindRecovered(r.items || []);
+      f.recover = { status: r.status === 'done' ? 'done' : 'error', checked: r.checked || 0,
+                    found: r.found || 0, total: r.total || 0, note: r.note || '',
+                    error: r.error || '' };
+      render();
+      if (r.status === 'done') {
+        toast('Recovered ' + (r.found || 0) + ' of ' + (r.total || 0) +
+          ' addresses from company websites', 'ok');
+      }
+    });
+  }
+
+  function pollFindScan(jobId) {
+    var f = state.find;
+    var offer = f.offer;
+    call('/api/find/scan/status?job_id=' + encodeURIComponent(jobId)).then(function (r) {
+      if (state.find !== f || f.offer !== offer) return;
+      if (!r.ok) {
+        f.scan = { status: 'error', error: r.error || 'The scan failed.' };
+        render();
+        return;
+      }
+      f.scan = { status: r.status, scanned: r.scanned || 0, matched: r.matched || 0,
+                 files: r.files || [], error: r.error || '', note: r.note || '',
+                 took: r.took_ms || 0 };
+      if (r.status === 'running') {
+        render();
+        setTimeout(function () { pollFindScan(jobId); }, 1200);
+        return;
+      }
+      if (r.status === 'done') {
+        var added = mergeFindItems(r.items || []);
+        if (added) {
+          toast(added + ' lead' + (added === 1 ? '' : 's') + ' found in the file' +
+            ((r.files || []).length > 1 ? 's' : ''));
+        } else {
+          toast('No new company in those files matched this offer.', 'err');
+        }
+      }
+      render();
+    });
+  }
+
+  function openFindAuto(items) {
+    var f = state.find;
+    if (!items || !items.length) return;
+    var withEmail = items.filter(function (it) {
+      return (it.email || '').indexOf('@') > 0;
+    }).length;
+    if (!withEmail) return toast('None of these leads has an email address yet.', 'err');
+    var onlyValid = items.length !== f.items.length;
+    var root = openModal({
+      title: 'Start the automatic system',
+      subtitle: f.offer + (onlyValid ? ' - ' + num(items.length) + ' verified valid' : ''),
+      wide: true,
+      body: '<div class="small">This loads the ' + num(items.length) + ' leads' +
+        (onlyValid ? ' that verified valid' : ' on this page') + ' (' + num(withEmail) +
+        ' with an email) into the sending army for this offer, uses the mailboxes already ' +
+        'assigned to it, reads each company website for a personal first line, and writes ' +
+        'one unique email per contact.</div>' +
+        '<div class="callout" style="margin-top:12px"><strong>Nothing sends until you choose.</strong> ' +
+        'Queue drafts first to review every email, or send automatically inside the sending window. ' +
+        'Send automatically turns off draft review for the whole Army, not only this offer. ' +
+        'Replies are monitored every 10 minutes.</div>' +
+        '<div class="small dim" style="margin-top:8px">The Army writes in small batches, ' +
+        'so a long list fills up over time.</div>',
+      footer: '<button class="btn" data-close>Cancel</button>' +
+        '<button class="btn" id="find-auto-review">Queue drafts for review</button>' +
+        '<button class="btn primary" id="find-auto-send">Send automatically</button>'
+    });
+    $('#find-auto-review', root).onclick = function () { closeModal(); launchFindAuto(false, items); };
+    $('#find-auto-send', root).onclick = function () { closeModal(); launchFindAuto(true, items); };
+  }
+
+  function launchFindAuto(sendNow, chosen) {
+    var f = state.find;
+    var offer = f.offer;
+    var items = (chosen || f.items).slice();
+    f.auto = { data: null, error: '', busy: true };
+    render();
+    call('/api/find/auto', { offer: offer, items: items, send_now: sendNow }).then(function (r) {
+      if (state.find !== f) return;
+      if (!r.ok) {
+        f.auto = { data: null, error: r.error || 'Could not start.', busy: false };
+        render();
+        return toast(f.auto.error, 'err');
+      }
+      toast(sendNow ? 'Sending automatically...' : 'Drafts are being written...');
+      pollFindAuto();
+    });
+  }
+
+  function pollFindAuto() {
+    var f = state.find;
+    if (!f || !f.offer || !f.auto) return;
+    var offer = f.offer;
+    f.autoTick = (f.autoTick || 0) + 1;
+    var tick = f.autoTick;
+    call('/api/find/auto/status?offer=' + encodeURIComponent(offer)).then(function (r) {
+      if (state.find !== f || f.offer !== offer || tick !== f.autoTick) return;
+      if (!r.ok) {
+        f.auto = { data: f.auto.data, error: r.error || 'Could not read the status.', busy: false };
+        render();
+        return;
+      }
+      f.auto = { data: r, error: '', busy: false };
+      render();
+      var job = r.job || {};
+      if (job.status === 'running' && state.view === 'find') setTimeout(pollFindAuto, 4000);
+    });
+  }
+
   var actions = {
     reload: function () { window.location.reload(); },
+    'find-offer': function (el) {
+      var f = state.find;
+      var name = el.dataset.v || '';
+      if (!name) return;
+      f.offer = name;
+      f.domain = '';
+      f.brief = { offer: name, industries: [], keywords: [], roles: [], size: '', country: '' };
+      f.items = []; f.total = 0; f.offset = 0; f.searched = false; f.error = '';
+      f.scan = null; f.verify = null; f.recover = null; f.auto = null;
+      actions['find-search']();
+    },
+    'find-run': function () {
+      var f = state.find;
+      var input = $('#find-domain');
+      f.domain = (input ? input.value : f.domain).trim();
+      if (!f.domain) return toast('Type your domain first', 'err');
+      f.offer = '';
+      f.busy = true; f.error = ''; f.searched = false; f.items = []; f.total = 0;
+      f.scan = null; f.verify = null; f.recover = null; f.auto = null;
+      render();
+      call('/api/find/analyze', { domain: f.domain }).then(function (r) {
+        f.busy = false;
+        if (!r.ok) { f.error = r.error || 'Could not read that site.'; render(); return; }
+        f.brief = r.brief; f.read = r.read;
+        f.brief.offer = '';
+        render();
+        actions['find-search']();
+      });
+    },
+    'find-search': function () {
+      var f = state.find;
+      if (!f.brief || f.busy) return;
+      findSync();
+      f.brief.offer = f.offer || '';
+      f.busy = true; f.error = ''; f.offset = 0; f.verify = null; f.recover = null; render();
+      call('/api/find/search', { brief: f.brief, limit: 50, offset: 0 }).then(function (r) {
+        f.busy = false;
+        if (!r.ok) { f.error = r.error || 'Search failed.'; render(); return; }
+        f.items = r.items || []; f.total = r.total || 0; f.took = r.took_ms || 0;
+        f.searched = true; render();
+      });
+    },
+    'find-more': function () {
+      var f = state.find;
+      if (!f.brief || f.busy) return;
+      f.busy = true; render();
+      var offset = f.offset + f.items.length;
+      f.brief.offer = f.offer || '';
+      call('/api/find/search', { brief: f.brief, limit: 50, offset: offset }).then(function (r) {
+        f.busy = false;
+        if (!r.ok) { f.error = r.error || 'Search failed.'; render(); return; }
+        f.offset = offset;
+        f.items = f.items.concat(r.items || []);
+        f.total = r.total || f.total; render();
+      });
+    },
+    'find-scan': function () {
+      var f = state.find;
+      if (!f.offer || (f.scan && f.scan.status === 'running')) return;
+      call('/api/dialog/pick', {
+        title: 'Choose files to scan for ' + f.offer,
+        extensions: ['csv', 'tsv', 'txt', 'xlsx', 'xls', 'json', 'parquet', 'duckdb', 'sqlite', 'db'],
+        multi: true
+      }).then(function (r) {
+        if (!r.ok) return toast(r.error || 'Could not open the file picker.', 'err');
+        if (r.cancelled) return;
+        var paths = r.paths || (r.path ? [r.path] : []);
+        if (!paths.length) return;
+        f.scan = { status: 'running', scanned: 0, matched: 0, files: [], error: '', note: '' };
+        render();
+        call('/api/find/scan', { paths: paths, offer: f.offer, brief: f.brief || {}, max_rows: 25000 })
+          .then(function (start) {
+            if (state.find !== f) return;
+            if (!start.ok) {
+              f.scan = { status: 'error', error: start.error || 'Could not start the scan.' };
+              render();
+              return;
+            }
+            pollFindScan(start.job_id);
+          });
+      });
+    },
+    'find-verify': function () {
+      var f = state.find;
+      if (!f.items.length || (f.verify && f.verify.busy)) return;
+      f.verify = { busy: true, valid: 0, risky: 0, invalid: 0 };
+      render();
+      call('/api/find/verify', { items: f.items.slice(0, 500), limit: 200 }).then(function (r) {
+        if (state.find !== f) return;
+        if (!r.ok) {
+          f.verify = null;
+          render();
+          return toast(r.error || 'Could not verify the list.', 'err');
+        }
+        f.items = r.items || f.items;
+        var res = r.results || {};
+        f.verify = { busy: false, valid: res.valid || 0, risky: res.risky || 0,
+                     invalid: res.invalid || 0 };
+        render();
+        toast('Checked ' + (r.checked || 0) + ': ' + f.verify.valid + ' valid, ' +
+          f.verify.risky + ' risky, ' + f.verify.invalid + ' invalid');
+      });
+    },
+    'find-auto': function () {
+      openFindAuto(state.find.items.slice());
+    },
+    'find-send-valid': function () {
+      var f = state.find;
+      var valid = (f.items || []).filter(function (it) {
+        return it.verify_status === 'valid';
+      });
+      if (!valid.length) return toast('No verified valid addresses on this list.', 'err');
+      openFindAuto(valid);
+    },
+    'find-recover': function () {
+      var f = state.find;
+      var targets = (f.items || []).filter(function (it) {
+        return !it.email || it.verify_status === 'invalid';
+      });
+      if (!targets.length) return toast('Every address on this list is present.', 'err');
+      f.recover = { status: 'running', checked: 0, found: 0, total: targets.length,
+                    stage: 'reading sites' };
+      render();
+      call('/api/find/recover', { items: targets }).then(function (r) {
+        if (state.find !== f) return;
+        if (!r.ok) {
+          f.recover = { status: 'error', error: r.error || 'Could not start the lookup.' };
+          render();
+          return toast(f.recover.error, 'err');
+        }
+        pollFindRecover(r.job_id);
+      });
+    },
+    'find-auto-refresh': function () {
+      if (state.find.auto) {
+        state.find.autoTick = 0;
+        pollFindAuto();
+      }
+    },
+    'find-add-ind': function () {
+      var el = $('#find-industry');
+      var value = el ? el.value.trim() : '';
+      if (!value) return;
+      findSync();
+      var list = state.find.brief.industries || [];
+      if (list.indexOf(value) < 0) list.push(value);
+      state.find.brief.industries = list.slice(0, 8);
+      render();
+    },
+    'find-del-ind': function (el) {
+      findSync();
+      state.find.brief.industries = (state.find.brief.industries || []).filter(function (x) {
+        return x !== el.dataset.v;
+      });
+      render();
+    },
+    'find-add-kw': function () {
+      var el = $('#find-kw');
+      var value = el ? el.value.trim() : '';
+      if (!value) return;
+      findSync();
+      var list = state.find.brief.keywords || [];
+      if (list.indexOf(value) < 0) list.push(value);
+      state.find.brief.keywords = list.slice(0, 8);
+      render();
+    },
+    'find-del-kw': function (el) {
+      findSync();
+      state.find.brief.keywords = (state.find.brief.keywords || []).filter(function (x) {
+        return x !== el.dataset.v;
+      });
+      render();
+    },
+    'find-del-role': function (el) {
+      findSync();
+      state.find.brief.roles = (state.find.brief.roles || []).filter(function (x) {
+        return x !== el.dataset.v;
+      });
+      render();
+    },
+    'find-import': function () {
+      var f = state.find;
+      if (!f.items.length) return;
+      var btn = $('[data-act="find-import"]');
+      if (btn) { btn.disabled = true; btn.textContent = 'Adding...'; }
+      call('/api/find/import', { items: f.items }).then(function (r) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Add these to Leads'; }
+        if (!r.ok) return toast(r.error || 'Could not add them.', 'err');
+        toast(r.added + ' added to Leads' + (r.skipped ? ', ' + r.skipped + ' already there' : ''), 'ok');
+      });
+    },
+    'find-reset': function () {
+      state.find = { domain: '', offer: '', offers: state.find.offers, brief: null, read: null,
+                     db: state.find.db, items: [], total: 0, took: 0, offset: 0,
+                     busy: false, error: '', searched: false,
+                     scan: null, verify: null, recover: null, auto: null };
+      render();
+    },
     'social-refresh': function () { svCaptureForm(); loadSocial(); },
     'social-make': function () {
       svCaptureForm();
@@ -3646,6 +4458,22 @@
         refresh();
       });
     },
+    'mr-leads': function () {
+      call('/api/jobs/run', { key: 'manyreach_leads', async: true }).then(function (r) {
+        if (!r.ok) return toast(r.error || 'Could not start the walk', 'err');
+        toast('Reading the CRM - it carries on where it stopped');
+        refresh();
+      });
+    },
+    'mr-upload': function () {
+      var source = ($('#mr-up-source') || {}).value || 'leads';
+      call('/api/jobs/run', { key: 'manyreach_upload', async: true, params: { source: source } })
+        .then(function (r) {
+          if (!r.ok) return toast(r.error || 'Could not start the upload', 'err');
+          toast('Sending to Manyreach - it carries on where it stopped');
+          refresh();
+        });
+    },
     'mcp-add': function () {
       var name = svVal('mcp-name'), url = svVal('mcp-url'), token = svVal('mcp-token');
       if (!name || !url) return toast('A name and an MCP URL are required', 'err');
@@ -3662,6 +4490,7 @@
       var q = state.leads;
       LEAD_FILTER_KEYS.forEach(function (key) { q.filters[key] = ''; });
       q.filters.sort = 'newest';
+      q.pending = {};
       q.q = '';
       q.status = '';
       q.page = 1;
@@ -4130,7 +4959,28 @@
       });
     },
     'lead-clean-open': function () { leadCleanModal(); },
+    'lead-bare-open': function () { bareDomainsModal(); },
     'osm-open': function () { osmModal(); },
+    'lead-bare': function (el) {
+      var remove = el.dataset.remove === '1';
+      var fmt = el.dataset.fmt === 'txt' ? 'txt' : 'csv';
+      var keep = !!($('#bare-keep') && $('#bare-keep').checked);
+      if (remove && !confirm('Write every bare domain to a file, then remove those rows ' +
+          'from the list?' + (keep ? ' They go to the quarantine whole and can be allowed back.'
+            : ' No copy is kept - this cannot be undone.'))) return;
+      var label = el.textContent;
+      el.disabled = true;
+      el.textContent = 'Starting...';
+      call('/api/jobs/run', { key: 'leads_bare', async: true,
+          params: { fmt: fmt, remove: remove, keep: keep } }).then(function (r) {
+        el.disabled = false;
+        el.textContent = label;
+        if (!r.ok) return toast(r.error || 'Could not start the export', 'err');
+        toast((remove ? 'Export and delete started' : 'Export started') +
+          ' - the bar shows its progress, the file shows on Results');
+        startLeadPoll();
+      });
+    },
     'lead-clean': function (el) {
       var dry = el.dataset.dry === '1';
       if (!dry && !confirm('Remove every lead with no usable contact? They are kept in a ' +
@@ -4313,6 +5163,7 @@
       var payload = {
         sender_name: $('#set-sender').value.trim(),
         company_name: $('#set-company').value.trim(),
+        signature: ($('#set-signature') || {}).value ? $('#set-signature').value : '',
         contact_email: ($('#set-contact') || {}).value ? $('#set-contact').value.trim() : '',
         offers_locked: $('#set-offers-locked') ? $('#set-offers-locked').checked : true,
         sending: {
@@ -4937,28 +5788,139 @@
     });
   }
 
-  // ---- leads.cm LinkedIn: the table is a paid subscription, the button opens the offer
+  // ---- leads.cm LinkedIn: download into data/linkedin.db, then pull slices into Leads
   function linkedinModal() {
-    call('/api/linkedin/status').then(function (st) {
-      linkedinOffer((st && st.offer_url) ||
-        'https://123brando--verkaufstunnel.thrivecart.com/leadscm-unlimited-leads-offer/');
-    });
-  }
-
-  // The table is a paid leads.cm subscription - there is no in-app unlock, only the offer.
-  function linkedinOffer(url) {
-    openModal({
-      title: 'LinkedIn data',
-      subtitle: 'About 105 million LinkedIn contacts in 237 countries - the full table behind leads.cm.',
-      body: '<div class="callout small">The LinkedIn table is a paid service. ' +
-        'Open the offer page to get access to the about 105 million contacts.</div>' +
+    var timer = null;
+    function statusBoxes(prefix, picked) {
+      return ['valid', 'good', 'risky'].map(function (st) {
+        return '<label class="check"><input type="checkbox" data-' + prefix + '="' + st + '"' +
+          (picked.indexOf(st) >= 0 ? ' checked' : '') + '> ' + st + '</label>';
+      }).join(' ');
+    }
+    function picked(root, prefix) {
+      return $$('[data-' + prefix + ']', root).filter(function (el) { return el.checked; })
+        .map(function (el) { return el.getAttribute('data-' + prefix); });
+    }
+    var root = openModal({
+      wide: true,
+      title: 'LinkedIn data (leads.cm)',
+      subtitle: 'About 105 million contacts in 237 countries, downloaded to data/linkedin.db. ' +
+        'Only contacts with an email are kept; bounced addresses are dropped.',
+      body: '<div id="li-status" class="small dim">Loading...</div>' +
+        '<div class="card tight mt"><div class="card-head"><h3>Download</h3></div>' +
+        '<div class="row"><div class="field"><label>Countries</label>' +
+        '<input type="text" id="li-countries" value="all" placeholder="all, or: Slovakia, Czech Republic">' +
+        '</div></div>' +
+        '<div class="small">Email status to keep (only United States files have one): ' +
+        statusBoxes('dl', ['valid', 'good', 'risky']) + '</div>' +
+        '<label class="check small"><input type="checkbox" id="li-unchecked" checked> ' +
+        'also keep countries without a status (bounce list removed, not verified)</label>' +
         '<div class="toolbar mt" style="margin-bottom:0">' +
-        '<button class="btn primary" id="li-offer">Open the offer page</button></div>',
+        '<button class="btn primary" id="li-start">Start download</button>' +
+        '<span class="small dim">Stop any time - it carries on from the next file. ' +
+        'It stops by itself below 8 GB free disk.</span></div>' +
+        '<div id="li-live" class="mt"></div></div>' +
+        '<div class="card tight mt"><div class="card-head"><h3>Pull into Leads</h3></div>' +
+        '<div class="row"><div class="field"><label>Countries</label>' +
+        '<input type="text" id="lp-countries" placeholder="Slovakia, Czech Republic"></div>' +
+        '<div class="field"><label>Job title contains</label>' +
+        '<input type="text" id="lp-titles" placeholder="CEO, owner, operations"></div></div>' +
+        '<div class="row"><div class="field"><label>Industry contains</label>' +
+        '<input type="text" id="lp-industries" placeholder="manufacturing, machinery"></div>' +
+        '<div class="field"><label>How many</label>' +
+        '<input type="number" id="lp-limit" value="500" min="1" max="100000"></div></div>' +
+        '<div class="small">Email status: ' + statusBoxes('pl', ['valid', 'good']) +
+        ' <label class="check"><input type="checkbox" data-pl="unchecked"> unchecked</label></div>' +
+        '<div class="toolbar mt" style="margin-bottom:0">' +
+        '<button class="btn" id="lp-preview">Preview</button>' +
+        '<button class="btn primary" id="lp-pull">Pull into Leads</button></div>' +
+        '<div id="lp-out" class="mt"></div></div>',
       footer: '<button class="btn" data-close>Close</button>',
       onMount: function (r) {
-        $('#li-offer', r).onclick = function () { window.open(url, '_blank', 'noopener'); };
+        $('#li-start', r).onclick = function () {
+          var params = { countries: $('#li-countries', r).value || 'all',
+            statuses: picked(r, 'dl').join(','),
+            no_status: $('#li-unchecked', r).checked ? 'keep' : 'skip' };
+          if (!params.statuses && params.no_status === 'skip') {
+            toast('Pick at least one status to keep.', 'err'); return;
+          }
+          call('/api/jobs/run', { key: 'linkedin_download', async: true, params: params })
+            .then(function (res) {
+              if (!res.ok) toast(res.error, 'err'); else toast('Download started');
+              paint();
+            });
+        };
+        function pullParams() {
+          return { countries: $('#lp-countries', r).value, titles: $('#lp-titles', r).value,
+            industries: $('#lp-industries', r).value, statuses: picked(r, 'pl').join(','),
+            limit: Number($('#lp-limit', r).value) || 500 };
+        }
+        $('#lp-preview', r).onclick = function () {
+          var p = pullParams();
+          var qs = Object.keys(p).map(function (k) {
+            return k + '=' + encodeURIComponent(k === 'limit' ? 25 : p[k]);
+          }).join('&');
+          $('#lp-out', r).innerHTML = '<div class="small dim">Searching...</div>';
+          call('/api/linkedin/search?' + qs).then(function (res) {
+            if (!res.ok) { $('#lp-out', r).innerHTML = '<div class="callout small">' + h(res.error) + '</div>'; return; }
+            $('#lp-out', r).innerHTML = res.rows.length ? '<table class="table small"><thead><tr>' +
+              '<th>Name</th><th>Title</th><th>Company</th><th>Country</th><th>Email</th><th>Status</th>' +
+              '</tr></thead><tbody>' + res.rows.map(function (x) {
+                return '<tr><td>' + h(x.first_name + ' ' + x.last_name) + '</td><td>' + h(x.title) +
+                  '</td><td>' + h(x.company || '') + '</td><td>' + h(x.country) + '</td><td class="mono">' +
+                  h(x.email) + '</td><td>' + h(x.status) + '</td></tr>';
+              }).join('') + '</tbody></table><div class="small dim">First 25 matches not yet in Leads.</div>'
+              : '<div class="callout small">Nothing matches (or it is all pulled already).</div>';
+          });
+        };
+        $('#lp-pull', r).onclick = function () {
+          var b = this; b.disabled = true;
+          call('/api/jobs/run', { key: 'linkedin_to_leads', params: pullParams() }).then(function (res) {
+            b.disabled = false;
+            var s = res.summary || res;
+            if (res.ok === false) { toast(res.error || 'Pull failed', 'err'); return; }
+            toast(num(s.created || 0) + ' new leads added');
+            $('#lp-out', r).innerHTML = '<div class="callout small">' + num(s.matched || 0) +
+              ' matched - ' + num(s.created || 0) + ' added to Leads - ' + num(s.skipped || 0) +
+              ' were already there</div>';
+          });
+        };
+        paint();
+        timer = setInterval(function () {
+          if (!document.body.contains(r.querySelector('#li-status'))) { clearInterval(timer); return; }
+          paint();
+        }, 4000);
       }
     });
+    function paint() {
+      call('/api/linkedin/status').then(function (st) {
+        var box = root.querySelector('#li-status');
+        if (!box) return;
+        if (!st.ok) { box.innerHTML = h(st.error || 'No status'); return; }
+        var pct = st.files_total ? Math.round(st.files_done * 100 / st.files_total) : 0;
+        var counted = st.counted;
+        box.innerHTML = '<div class="row" style="gap:18px;flex-wrap:wrap">' +
+          '<span><strong>' + num(st.contacts || 0) + '</strong> contacts kept</span>' +
+          '<span><strong>' + num(st.files_done || 0) + '</strong> of ' + num(st.files_total) +
+          ' files read (' + pct + '%)</span>' +
+          '<span>linkedin.db <strong>' + st.db_gb + ' GB</strong></span>' +
+          '<span>free disk <strong>' + st.free_gb + ' GB</strong></span></div>' +
+          (counted ? '<div class="small dim">Last full count: ' + num(counted.contacts) + ' unique contacts at ' +
+            num(counted.companies) + ' companies - ' + Object.keys(counted.by_status || {}).map(function (k) {
+              return h(k) + ' ' + num(counted.by_status[k]);
+            }).join(' - ') + '</div>' : '');
+      });
+      call('/api/jobs/live').then(function (res) {
+        var live = root.querySelector('#li-live');
+        if (!live) return;
+        var j = (res.running || []).filter(function (x) { return x.key === 'linkedin_download'; })[0];
+        var start = root.querySelector('#li-start');
+        if (start) start.disabled = !!j;
+        live.innerHTML = j ? runningBar(j) + '<pre class="imp-log" style="max-height:140px;margin-top:6px">' +
+          h((j.lines || []).slice(-8).join('\n')) + '</pre>' : '';
+        wireCancel(live);
+      });
+    }
   }
   
   // ---- sequence editor
@@ -6352,9 +7314,9 @@
     if (offers.length && (!r.offer || !offers.filter(function (o) { return o.id === r.offer.id; }).length)) return;
     var head = pageHead('Radar', 'Step 1: read the business link, then Edit offer for the offer and buyer profile. ' +
       'Step 2: hunt the signals, leads and domains for the companies that fit. ' +
-      'Step 3: approve the best - the Army sends them.',
+      'Step 3: approve the best - the agents send them.',
       '<button class="btn primary" data-ra="new-offer">+ New offer</button>' +
-      '<button class="btn" data-nav="army">Open Army &rarr;</button>');
+      '<button class="btn" data-nav="army">Open agents &rarr;</button>');
     if (!offers.length) {
       root.innerHTML = head + '<div class="card"><div class="empty"><div class="big">No offer yet</div>' +
         '<p>Add the offer you sell. Radar turns it into an offer card, reads the website and the ideal ' +
@@ -6369,6 +7331,7 @@
           (o.active ? '' : ' (inactive)') + '</option>';
       }).join('') + '</select>' +
       '<button class="btn sm" data-ra="edit-offer">Edit offer</button>' +
+      '<button class="btn sm primary" data-ra="find-leads">Find leads for this offer</button>' +
       '<button class="btn sm ghost" data-ra="delete-offer" title="Removes the offer and its connections. ' +
       'The Upgrades shelf is a separate read-only file and is never touched.">Delete offer</button>' +
       '<button class="btn sm" data-ra="match-leads">Match my leads</button>' +
@@ -6822,17 +7785,30 @@
       '</div>';
   }
 
-  function radarHuntHtml(r) {
+function fullToggle(hunt) {
+  var Q = String.fromCharCode(34);
+  var on = (hunt && hunt.params && hunt.params.full) ? ' checked' : '';
+  return '<div class=' + Q + 'field' + Q + '><label>Scope</label><label class=' + Q + 'small' + Q +
+    ' style=' + Q + 'display:flex;align-items:center;gap:6px' + Q + '><input type=' + Q + 'checkbox' + Q +
+    ' id=' + Q + 'h-full' + Q + on + '> scan the whole database</label></div>';
+}
+
+function radarHuntHtml(r) {
     var hunt = r.hunt;
     var run = r.run || {};
     var mine = run.running && hunt && run.hunt_id === hunt.id;
+    var all = !!(hunt && hunt.params && hunt.params.pull === 'all');
+    var exportOn = !!(hunt && hunt.params && hunt.params.auto_export);
     var html = '<div class="card"><div class="card-head"><h2><span class="step-chip">2</span>Hunt the companies</h2><div class="spacer"></div>' +
       (run.running ? '<button class="btn sm" data-ra="stop">Stop</button>' :
         '<button class="btn primary" data-ra="hunt">Hunt</button>') + '</div>' +
-      '<div class="row"><div class="field"><label>Pull up to</label><input id="h-pull" type="number" min="50" max="20000" value="' +
-      ((hunt && hunt.params && hunt.params.pull) || 2000) + '"></div>' +
-      '<div class="field"><label>Keep the best</label><input id="h-keep" type="number" min="10" max="1000" value="' +
-      ((hunt && hunt.params && hunt.params.keep) || 200) + '"></div></div>';
+      '<div class="row"><div class="field"><label>How much to pull and keep</label><select id="h-mode">' +
+      '<option value="default"' + (all ? '' : ' selected') + '>Default (2,000 pulled, best 200 kept)</option>' +
+      '<option value="all"' + (all ? ' selected' : '') + '>All - no pull or keep limit</option></select>' +
+      '<div class="hint small dim">All reads every source until it runs out or the scan budget ends; a full scan can run for an hour.</div></div>' +
+      '<div class="field"><label>Export</label><label class="small" style="display:flex;align-items:center;gap:6px">' +
+      '<input type="checkbox" id="h-export"' + (exportOn ? ' checked' : '') + '> export the ideal leads after the hunt</label>' +
+      '<div class="hint small dim">One CSV per offer in data/hunt_exports.</div></div>' + fullToggle(hunt) + '</div>';
     var t = (hunt && hunt.params && hunt.params.targeting) || null;
     var card = r.card || {};
     var buyer = (t && t.buyer_role) || card.buyer_role || '';
@@ -7006,8 +7982,11 @@
   RA_ACTIONS.hunt = function (b) {
     b.disabled = true;
     saveCard().then(function () {
-      return call('/api/radar/hunt', { offer_id: RA.offerId, pull: Number($('#h-pull').value || 2000),
-                                       keep: Number($('#h-keep').value || 200) });
+    var all = $('#h-mode') && $('#h-mode').value === 'all';
+    return call('/api/radar/hunt', { offer_id: RA.offerId, pull: all ? 'all' : 2000,
+                                       keep: all ? 'all' : 200,
+                                       full: !!($('#h-full') && $('#h-full').checked),
+                                       auto_export: !!($('#h-export') && $('#h-export').checked) });
     }).then(function (res) {
       b.disabled = false;
       if (!res.ok) return toast(res.error, 'err');
@@ -7042,7 +8021,7 @@
     call('/api/radar/skip', { hunt_id: RA.radar.hunt.id, domain: b.dataset.d }).then(function () { radarLoad(true); });
   };
   RA_ACTIONS.never = function (b) {
-    if (!window.confirm('Never contact ' + b.dataset.d + ' from the Army?')) return;
+    if (!window.confirm('Never contact ' + b.dataset.d + ' from the agents?')) return;
     call('/api/radar/skip', { hunt_id: RA.radar.hunt.id, domain: b.dataset.d, never: true }).then(function () {
       toast('Blocked ' + b.dataset.d); radarLoad(true);
     });
@@ -7139,6 +8118,18 @@
   RA_ACTIONS['match-leads'] = function () {
     if (!RA.offerId) return toast('Pick an offer first', 'err');
     offerMatches(RA.offerId);
+  };
+  RA_ACTIONS['find-leads'] = function () {
+    var offers = radarOffersOf(RA.radar);
+    var o = offers.filter(function (x) { return x.id === RA.offerId; })[0] || (RA.radar && RA.radar.offer);
+    if (!o || !o.name) return toast('Pick an offer first', 'err');
+    state.find.offer = o.name;
+    state.find.domain = '';
+    state.find.brief = { offer: o.name, industries: [], keywords: [], roles: [], size: '', country: '' };
+    state.find.items = []; state.find.total = 0; state.find.offset = 0;
+    state.find.searched = false; state.find.error = '';
+    go('find');
+    actions['find-search']();
   };
   RA_ACTIONS.analyze = function (b) {
     RA.aiText = ($('#ra-ai-text') || {}).value || '';
@@ -7249,7 +8240,7 @@
   function armyLoad(keepScroll) {
     var y = window.scrollY;
     return Promise.all([call('/api/army/state'), call('/api/army/drafts?status=pending')]).then(function (res) {
-      if (!res[0].ok) { toast(res[0].error || 'Army did not load', 'err'); return; }
+      if (!res[0].ok) { toast(res[0].error || 'Agents did not load', 'err'); return; }
       RA.army = res[0];
       RA.drafts = res[1].ok ? res[1].drafts : [];
       if (state.view === 'army') {
@@ -7267,45 +8258,111 @@
       if (document.activeElement && /TEXTAREA|INPUT|SELECT/.test(document.activeElement.tagName)) return;
       armyLoad(true);
     }, 45000);
-    return '<div id="army-root"><div class="empty"><p>Mustering the army...</p></div></div>';
+    return '<div id="army-root"><div class="empty"><p>Loading agents...</p></div></div>';
   }
 
-  // ------------------------------------------------------------------ army: paint
+  // ------------------------------------------------------------------ agents: paint
+  function armyCounts(A) {
+    var c = { active: 0, training: 0, paused: 0, benched: 0, sentToday: 0, queue: 0, owned: 0,
+              unassigned: 0, drafts: 0, sent: 0, replies: 0, positives: 0 };
+    (A.soldiers || []).forEach(function (s) {
+      c[s.state] = (c[s.state] || 0) + 1;
+      var en = s.energy || {}; var t = s.totals || {};
+      c.sentToday += Number(en.used || 0);
+      c.queue += Number(s.queue || 0);
+      c.owned += Number(s.owned || 0);
+      c.drafts += Number(s.drafts || 0);
+      c.sent += Number(t.sent || 0);
+      c.replies += Number(t.replies || 0);
+      c.positives += Number(t.positives || 0);
+    });
+    (A.offers || []).forEach(function (o) { c.unassigned += Number(o.unassigned || 0); });
+    return c;
+  }
+
   function paintArmy() {
     var root = $('#army-root');
     if (!root) return;
     var A = RA.army;
     A.offers = A.offers || [];
-    var html = pageHead('Army', 'Each soldier works one mailbox and one offer. It takes companies the Radar approved, ' +
-      'writes to each one from what its site says, and levels up from the replies.',
-      '<button class="btn" data-ra="deploy">Deploy soldiers</button>' +
-      '<button class="btn" data-ra="turn-all">Turn for everyone</button>' +
+    var c = armyCounts(A);
+    var working = c.active + c.training;
+    var states = [];
+    if (c.paused) states.push(num(c.paused) + ' paused');
+    if (c.benched) states.push(num(c.benched) + ' benched');
+    if (c.training) states.push(num(c.training) + ' learning');
+    var html = pageHead('Agents', 'Each agent owns one mailbox and one offer. It works only its own leads and writes one personal email per company from what their website says.',
+      '<button class="btn" data-ra="recruit">+ New agent</button>' +
+      '<button class="btn" data-ra="turn-all">Write for all</button>' +
       '<button class="btn ghost" data-ra="pause-all">Pause all</button>' +
       '<button class="btn ghost" data-ra="resume-all">Resume all</button>');
     if (!A.mailboxes.length) {
-      html += '<div class="callout"><strong>No mailbox yet.</strong> Every soldier needs its own inbox. ' +
+      html += '<div class="callout"><strong>No mailbox yet.</strong> Every agent needs its own inbox. ' +
         '<a href="#mailboxes">Add mailboxes</a> - or sync your Manyreach senders in Settings - then come back.</div>';
     }
     if (!A.offers.length) {
-      html += '<div class="callout"><strong>No offer yet.</strong> <a href="#radar">Paste one on the Radar</a> - soldiers sell offers.</div>';
+      html += '<div class="callout"><strong>No offer yet.</strong> <a href="#radar">Paste one on the Radar</a> - agents sell offers.</div>';
     }
-    html += '<div class="grid cols-3" style="align-items:start">' + armyWriterHtml(A) + armyMissionHtml(A) + armyRanksHtml(A) + '</div>';
+    html += '<div class="grid cols-4">' +
+      '<div class="card tight kpi"><div class="label">Agents</div><div class="value">' + num(working) + '</div>' +
+      '<div class="delta">' + (states.length ? states.join(' · ') : 'all working') + '</div></div>' +
+      '<div class="card tight kpi"><div class="label">Leads waiting</div><div class="value">' + num(c.queue + c.unassigned) + '</div>' +
+      '<div class="delta">' + num(c.queue) + ' assigned · ' + num(c.unassigned) + ' unassigned</div></div>' +
+      '<div class="card tight kpi"><div class="label">Drafts waiting</div><div class="value">' + num(A.drafts_pending) + '</div>' +
+      '<div class="delta">' + num(A.drafts_approved) + ' approved in the send queue</div></div>' +
+      '<div class="card tight kpi"><div class="label">Sent today</div><div class="value">' + num(c.sentToday) + '</div>' +
+      '<div class="delta">' + num(c.sent) + ' all time · ' + num(c.replies) + ' replies · ' + num(c.positives) + ' positive</div></div>' +
+      '</div>';
+    var tick = Math.max(1, Number((A.settings || {}).tick_minutes || 5));
+    var perDay = Math.floor(600 / tick);
+    var ceiling = (A.mailboxes || []).filter(function (m) { return m.active; }).reduce(function (a, m) {
+      return a + Number(m.daily_limit || 0);
+    }, 0);
+    html += '<div class="callout" style="margin-top:14px"><strong>Sending pace.</strong> The team sends 1 email every ' + num(tick) +
+      ' min inside the sending window - about <b>' + num(perDay) + '/day</b> for the whole team. The mailboxes allow <b>' + num(ceiling) +
+      '/day</b>.' + (perDay < ceiling ? ' The tick is the bottleneck, not the mailboxes.' : '') + '</div>';
+    html += armyOfferTableHtml(A);
     html += armyDraftsHtml(A);
-    html += '<div class="card-head" style="margin:18px 0 10px"><h2>Soldiers</h2><span class="small dim">&nbsp;' +
-      num(A.soldiers.length) + ' enlisted · ' + num(A.free_mailboxes.length) + ' free mailbox' +
-      (A.free_mailboxes.length === 1 ? '' : 'es') + '</span><div class="spacer"></div>' +
-      (A.free_mailboxes.length ? '<button class="btn sm" data-ra="recruit">+ New soldier</button>' : '') + '</div>';
+    var AV = RA.agentView || (RA.agentView = { offer: 0, q: '', all: false });
+    var agents = A.soldiers.filter(function (s) {
+      if (AV.offer && s.offer_id !== AV.offer) return false;
+      if (AV.q) {
+        var hay = ((s.name || '') + ' ' + (s.from_email || '') + ' ' + (s.offer_name || '')).toLowerCase();
+        if (hay.indexOf(AV.q.toLowerCase()) < 0) return false;
+      }
+      return true;
+    });
+    var shown = AV.all ? agents : agents.slice(0, 24);
+    html += '<div class="card-head" style="margin:18px 0 10px"><h2>Agents</h2><span class="small dim">&nbsp;' + num(A.soldiers.length) +
+      ' total · ' + num(A.free_mailboxes.length) + ' free mailbox' + (A.free_mailboxes.length === 1 ? '' : 'es') +
+      '</span><div class="spacer"></div>' + (A.free_mailboxes.length ? '<button class="btn sm" data-ra="recruit">+ New agent</button>' : '') + '</div>';
     if (!A.soldiers.length) {
-      html += '<div class="card"><div class="empty"><div class="big">No soldiers yet</div><p>' +
-        (A.mailboxes.length ? 'Press <b>Deploy soldiers</b> to put one on every mailbox in one click - on one offer, or spread across several.'
+      html += '<div class="card"><div class="empty"><div class="big">No agents yet</div><p>' +
+        (A.mailboxes.length ? 'Press <b>Add agents</b> to put one on every free mailbox in one click - on one offer, or spread across several.'
           : 'Add a mailbox first.') + '</p>' +
-        (A.mailboxes.length && A.offers.length ? '<button class="btn primary" data-ra="deploy">Deploy soldiers</button>' : '') + '</div></div>';
+        (A.mailboxes.length && A.offers.length ? '<button class="btn primary" data-ra="deploy">Add agents</button>' : '') + '</div></div>';
     } else {
-      html += '<div class="grid cols-3">' + A.soldiers.map(function (s) { return soldierHtml(s, A); }).join('') + '</div>';
+      html += '<div class="toolbar" style="margin-bottom:10px;gap:8px">' +
+        '<select id="agent-offer-filter" style="max-width:260px"><option value="0">All offers</option>' + A.offers.map(function (o) {
+          return '<option value="' + o.id + '"' + (AV.offer === o.id ? ' selected' : '') + '>' + h(o.name) + '</option>';
+        }).join('') + '</select>' +
+        '<input id="agent-search" type="search" placeholder="Search name, mailbox or offer" value="' + h(AV.q) + '" style="max-width:260px">' +
+        '<span class="small dim">' + num(agents.length) + ' matching</span><div class="spacer"></div>' +
+        (agents.length > 24 ? '<button class="btn sm ghost" data-ra="agent-show-all">' + (AV.all ? 'Show first 24' : 'Show all ' + num(agents.length)) + '</button>' : '') +
+        '</div>' +
+        '<div class="grid cols-3">' + shown.map(function (s) { return agentCardHtml(s, A); }).join('') + '</div>';
     }
-    html += '<div class="grid cols-2 mt" style="margin-top:14px;align-items:start">' + armyBoardHtml(A) + armyDoctrineHtml(A) + '</div>';
-    html += armyActivityHtml(A);
+    html += '<details class="card fold mt" style="margin-top:14px"><summary>Writer &amp; sending settings</summary>' +
+      '<div class="details-body">' + armyWriterHtml(A) + '</div></details>';
+    html += '<details class="fold mt" style="margin-top:14px"><summary class="card">Progress &amp; learning</summary>' +
+      '<div class="grid cols-2" style="margin-top:14px;align-items:start">' + armyMissionHtml(A) + armyRanksHtml(A) + '</div>' +
+      '<div class="grid cols-2" style="margin-top:14px;align-items:start">' + armyBoardHtml(A) + armyDoctrineHtml(A) + '</div>' +
+      '<div style="margin-top:14px">' + armyActivityHtml(A) + '</div></details>';
     root.innerHTML = html;
+    var aof = $('#agent-offer-filter');
+    if (aof) aof.onchange = function () { RA.agentView.offer = Number(aof.value) || 0; paintArmy(); };
+    var asr = $('#agent-search');
+    if (asr) asr.onchange = function () { RA.agentView.q = asr.value.trim(); paintArmy(); };
     $$('[data-soldier-offer]').forEach(function (sel) {
       sel.onchange = function () {
         call('/api/army/soldier/save', { id: Number(sel.dataset.soldierOffer), offer_id: Number(sel.value) }).then(function (res) {
@@ -7318,7 +8375,7 @@
       sel.onchange = function () {
         call('/api/army/soldier/save', { id: Number(sel.dataset.soldierAngle), angle: sel.value }).then(function (res) {
           if (!res.ok) return toast(res.error, 'err');
-          toast(sel.value ? 'Angle locked to ' + sel.value : 'Doctrine picks the angle'); armyLoad(true);
+          toast(sel.value ? 'Angle locked to ' + sel.value : 'Auto picks the angle'); armyLoad(true);
         });
       };
     });
@@ -7344,7 +8401,8 @@
       return '<label class="check" style="margin:6px 0" title="' + h(hint) + '"><input type="checkbox" data-army-toggle="' + key + '"' +
         (s[key] ? ' checked' : '') + '> ' + label + '</label>';
     }
-    var html = '<div class="card"><div class="card-head"><h2>Writer &amp; orders</h2></div>';
+    var html = '';
+    if (s.duckdb_path) html += '<div class="small">Contact source: <code>' + h(s.duckdb_path) + '</code></div>';
     if (w.configured) {
       html += '<div class="small">Messages are written by <b>' + h(w.name) + '</b> <span class="dim">' + h(w.model) + '</span></div>';
       if ((w.providers || []).length > 1) {
@@ -7353,7 +8411,7 @@
         }).join('') + '</select></div>';
       }
     } else {
-      html += '<div class="small dim">No AI writer yet - soldiers fall back to the offer\'s pitch template.</div>';
+      html += '<div class="small dim">No AI writer yet - agents fall back to the offer\'s pitch template.</div>';
     }
     if (!w.openrouter) {
       html += '<div class="mt"><div class="field" style="margin-bottom:6px"><label>OpenRouter API key</label>' +
@@ -7365,17 +8423,17 @@
       html += '<div class="mt"><button class="btn sm ghost" data-ra="openrouter-model">Change OpenRouter model</button></div>';
     }
     html += '<div class="sep" style="margin:10px 0"></div>' +
-      tog('review_first', 'Review every message before it goes out', 'Soldiers write drafts; you approve them below.') +
-      tog('auto', 'Soldiers work on their own (every ' + (s.tick_minutes || 5) + ' min)', 'Off: soldiers only move when you press Turn.') +
+      tog('review_first', 'Review every message before it goes out', 'Agents write drafts; you approve them below.') +
+      tog('auto', 'Agents work on their own (every ' + (s.tick_minutes || 5) + ' min)', 'Off: agents only move when you press Write next.') +
       tog('include_link', 'Put the offer link in the email', 'Adds the affiliate link and the disclosure under the message.') +
-      tog('followups', 'Follow-ups from Sergeant up', 'One follow-up 3 days after an unanswered email.');
-    return html + '</div>';
+      tog('followups', 'Follow-ups after the first email', 'One follow-up 3 days after an unanswered email.');
+    return html;
   }
 
   function armyMissionHtml(A) {
     var m = A.mission || {};
     var pct = Math.min(100, Math.round(100 * (m.progress || 0) / (m.target || 3)));
-    return '<div class="card"><div class="card-head"><h2>Weekly mission</h2><div class="spacer"></div>' +
+    return '<div class="card"><div class="card-head"><h2>Weekly goal</h2><div class="spacer"></div>' +
       '<span class="badge ' + (m.done ? 'green' : 'amber') + '">' + m.xp + ' XP</span></div>' +
       '<div style="font-weight:600">' + h(m.title) + '</div>' +
       '<div class="progress"><div class="fill" style="width:' + pct + '%;background:' + (m.done ? 'var(--green)' : 'var(--amber)') + '"></div></div>' +
@@ -7390,7 +8448,7 @@
   }
 
   function armyRanksHtml(A) {
-    return '<div class="card"><div class="card-head"><h2>Ranks</h2><span class="small dim">&nbsp;send 5 · reply 10 · positive 50 XP</span></div>' +
+    return '<div class="card"><div class="card-head"><h2>Levels</h2><span class="small dim">&nbsp;send 5 · reply 10 · positive 50 XP</span></div>' +
       '<div class="list">' + A.ranks.map(function (r, i) {
         return '<div class="list-item" style="padding:5px 0"><div class="avatar" style="width:26px;height:26px;font-size:11px">' + (i + 1) +
           '</div><div class="grow"><strong>' + h(r.name) + '</strong> <span class="small dim">' + num(r.xp) + ' XP</span>' +
@@ -7402,9 +8460,9 @@
     var list = RA.drafts || [];
     if (!list.length) {
       return (A.settings.review_first && A.soldiers.length) ? '<div class="callout mt" style="margin-top:14px">No drafts waiting. ' +
-        'Press <b>Turn</b> on a soldier (or <b>Turn for everyone</b>) - it picks the best company in its territory and writes to it.</div>' : '';
+        'Press <b>Write next</b> on an agent (or <b>Write for all</b>) - it picks the best company in its own leads and writes to it.</div>' : '';
     }
-    return '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Waiting for your approval</h2>' +
+    return '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Drafts to review</h2>' +
       '<span class="small dim">&nbsp;' + num(list.length) + ' drafts · approved ones go out inside the sending window, one gap at a time</span>' +
       '<div class="spacer"></div><button class="btn sm" data-ra="approve-all">Approve all</button></div>' +
       list.map(function (d) {
@@ -7427,58 +8485,90 @@
       }).join('') + '</div>';
   }
 
-  function soldierHtml(s, A) {
+  function agentCardHtml(s, A) {
     var rk = s.rank || {};
     var en = s.energy || {};
     var hl = s.health || {};
-    var stateColor = { training: 'blue', active: 'green', paused: 'grey', benched: 'red' }[s.state] || 'grey';
-    var span = (rk.next_xp || rk.xp) - (rk.floor_xp || 0);
-    var xpPct = rk.next_xp ? Math.round(100 * (rk.xp - rk.floor_xp) / Math.max(1, span)) : 100;
-    var enPct = en.limit ? Math.round(100 * (en.used + en.queued) / en.limit) : 100;
     var t = s.totals || {};
+    var st = { training: ['learning', 'blue'], active: ['working', 'green'], paused: ['paused', 'grey'],
+               benched: ['benched', 'red'] }[s.state] || [s.state || 'idle', 'grey'];
+    var enLeft = Math.max(0, Number(en.limit || 0) - Number(en.used || 0) - Number(en.queued || 0));
     var offerSel = '<select data-soldier-offer="' + s.id + '" style="font-size:12px;padding:4px 6px">' +
       '<option value="0">(no offer)</option>' + A.offers.map(function (o) {
         return '<option value="' + o.id + '"' + (o.id === s.offer_id ? ' selected' : '') + '>' + h(o.name) + '</option>';
       }).join('') + '</select>';
-    var angleSel = '<select data-soldier-angle="' + s.id + '" style="font-size:12px;padding:4px 6px"><option value="">angle: doctrine picks</option>' +
+    var angleSel = '<select data-soldier-angle="' + s.id + '" style="font-size:12px;padding:4px 6px"><option value="">angle: auto</option>' +
       A.angles.map(function (a) {
-        return '<option value="' + a + '"' + (s.angle_locked && s.angle === a ? ' selected' : '') + '>angle: ' + a + '</option>';
+        return '<option value="' + a + '"' + (s.angle_locked && s.angle === a ? ' selected' : '') + '>' + h(a) + '</option>';
       }).join('') + '</select>';
-    return '<div class="card"><div class="card-head" style="margin-bottom:6px"><div class="avatar" style="background:var(--accent-soft)">' +
-      h((s.name || '?').slice(0, 2).toUpperCase()) + '</div><div style="margin-left:8px"><div style="font-weight:700">' + h(s.name) +
-      '</div><div class="t-sub">' + h(s.from_email || s.mailbox_name || '') + '</div></div><div class="spacer"></div>' +
-      '<span class="badge ' + stateColor + '">' + h(s.state) + '</span></div>' +
-      '<div class="small"><b>Lv ' + (rk.level || 1) + ' ' + h(rk.name) + '</b> <span class="dim">' + num(rk.xp) + (rk.next_xp ? ' / ' + num(rk.next_xp) : '') + ' XP</span></div>' +
-      raBar(xpPct / 100, 'var(--violet)') +
-      '<div class="small mt">Energy <b>' + num(Math.max(0, en.limit - en.used - en.queued)) + '</b> left <span class="dim">(' + num(en.used) + ' sent' +
-      (en.queued ? ', ' + num(en.queued) + ' drafted' : '') + ' of ' + num(en.limit) + ' today)</span></div>' +
-      raBar(enPct / 100, 'var(--amber)') +
-      '<div class="mt" style="display:grid;gap:6px;margin-top:10px">' + offerSel + angleSel + '</div>' +
-      '<div class="small dim mt">Territory <b style="color:var(--text)">' + num(s.territory) + '</b> · sent ' + num(t.sent || 0) +
-      ' · replies ' + num(t.replies || 0) + ' · positive ' + num(t.positives || 0) + '</div>' +
-      '<div class="small dim">Mailbox health: <span style="color:' + (hl.status === 'ok' ? 'var(--green)' : hl.status === 'watch' ? 'var(--amber)' : 'var(--red)') + '">' +
-      h(hl.status) + '</span> · ' + num(hl.bounces) + ' bounces / ' + num(hl.sent) + ' sent (30d)</div>' +
-      '<div class="toolbar mt" style="margin:10px 0 0;gap:6px;flex-wrap:wrap">' +
-      '<button class="btn sm primary" data-ra="turn" data-id="' + s.id + '"' + (s.state === 'paused' || s.state === 'benched' ? ' disabled' : '') + '>Turn</button>' +
-      (s.state === 'paused' ? '<button class="btn sm" data-ra="sstate" data-id="' + s.id + '" data-state="active">Resume</button>' :
-        s.state === 'benched' ? '<button class="btn sm" data-ra="sstate" data-id="' + s.id + '" data-state="active">Unbench</button>' :
-          '<button class="btn sm ghost" data-ra="sstate" data-id="' + s.id + '" data-state="paused">Pause</button>') +
+    var action = s.state === 'paused'
+      ? '<button class="btn sm" data-ra="sstate" data-id="' + s.id + '" data-state="active">Resume</button>'
+      : s.state === 'benched'
+        ? '<button class="btn sm" data-ra="sstate" data-id="' + s.id + '" data-state="active">Unbench</button>'
+        : '<button class="btn sm ghost" data-ra="sstate" data-id="' + s.id + '" data-state="paused">Pause</button>';
+    return '<div class="card"><div class="card-head" style="margin-bottom:8px">' +
+      '<div class="avatar" style="background:var(--accent-soft)">' + h((s.name || '?').slice(0, 2).toUpperCase()) + '</div>' +
+      '<div style="margin-left:8px;min-width:0"><div style="font-weight:700">' + h(s.name) + '</div>' +
+      '<div class="t-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + h(s.from_email || s.mailbox_name || 'no mailbox') + '</div></div>' +
+      '<div class="spacer"></div><span class="badge ' + st[1] + '">' + h(st[0]) + '</span>' +
+      (s.mailbox_active ? '' : ' <span class="badge red">mailbox off</span>') + '</div>' +
+      '<div class="small"><b>Offer:</b> ' + h(s.offer_name || 'none') + '</div>' +
+      '<div style="display:grid;gap:6px;margin-top:8px">' + offerSel + angleSel + '</div>' +
+      '<div class="grid cols-3" style="gap:8px;margin-top:12px">' +
+      '<div class="kpi" style="padding:6px 8px"><div class="label">Own leads</div><div class="value" style="font-size:18px">' + num(s.queue) + '</div>' +
+      '<div class="delta">' + num(s.owned) + ' owned</div></div>' +
+      '<div class="kpi" style="padding:6px 8px"><div class="label">Drafts</div><div class="value" style="font-size:18px">' + num(s.drafts) + '</div>' +
+      '<div class="delta">pending</div></div>' +
+      '<div class="kpi" style="padding:6px 8px"><div class="label">Today</div><div class="value" style="font-size:18px">' + num(en.used) + '/' + num(en.limit) + '</div>' +
+      '<div class="delta">' + (s.mailbox_active ? num(enLeft) + ' left' : 'mailbox off') + '</div></div></div>' +
+      '<div class="small dim" style="margin-top:10px">Sent <b style="color:var(--text)">' + num(t.sent || 0) + '</b> · replies <b style="color:var(--text)">' +
+      num(t.replies || 0) + '</b> · positive <b style="color:var(--text)">' + num(t.positives || 0) + '</b> · last active ' +
+      (s.last_ts ? fmtWhen(s.last_ts) : 'never') + '</div>' +
+      '<div class="small dim" style="margin-top:4px">Lv ' + num(rk.level || 1) + ' ' + h(rk.name || '') + ' · ' + num(rk.xp || 0) + ' XP · mailbox ' +
+      '<span style="color:' + (hl.status === 'ok' ? 'var(--green)' : hl.status === 'watch' ? 'var(--amber)' : 'var(--red)') + '">' + h(hl.status || '?') + '</span></div>' +
+      '<div class="toolbar" style="margin:12px 0 0;gap:6px;flex-wrap:wrap">' +
+      '<button class="btn sm primary" data-ra="turn" data-id="' + s.id + '"' + (s.state === 'paused' || s.state === 'benched' || !s.mailbox_id || !s.mailbox_active ? ' disabled' : '') + '>Write next</button>' +
+      action +
       '<button class="btn sm ghost" data-ra="edit-soldier" data-id="' + s.id + '">Edit</button>' +
       '<button class="btn sm ghost" data-ra="dismiss" data-id="' + s.id + '">Dismiss</button></div></div>';
   }
 
+  function armyOfferTableHtml(A) {
+    var rows = A.offers.map(function (o) {
+      var team = A.soldiers.filter(function (s) { return s.offer_id === o.id; });
+      var working = team.filter(function (s) { return (s.state === 'active' || s.state === 'training') && s.mailbox_id > 0; }).length;
+      var queue = 0, drafts = 0, sent = 0, replies = 0;
+      team.forEach(function (s) {
+        queue += Number(s.queue || 0); drafts += Number(s.drafts || 0);
+        sent += Number((s.totals || {}).sent || 0); replies += Number((s.totals || {}).replies || 0);
+      });
+      var un = Number(o.unassigned || 0);
+      var canBalance = un > 0 && working > 0;
+      return '<tr><td><b>' + h(o.name) + '</b></td><td class="right">' + num(team.length) + '</td>' +
+        '<td class="right">' + num(queue) + '</td>' +
+        '<td class="right">' + num(un) + (canBalance ? ' <button class="btn sm ghost" style="margin-left:6px;padding:2px 8px" data-ra="rebalance" data-id="' + o.id + '">Balance</button>' : '') + '</td>' +
+        '<td class="right">' + num(drafts) + '</td><td class="right">' + num(sent) + '</td><td class="right">' + num(replies) + '</td></tr>';
+    }).join('');
+    return '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Leads by offer</h2>' +
+      '<span class="small dim">&nbsp;each offer\'s leads stay with its own agents</span><div class="spacer"></div>' +
+      '<button class="btn sm ghost" data-ra="rebalance-all">Balance all offers</button></div>' +
+      '<table><thead><tr><th>Offer</th><th class="right">Agents</th><th class="right">Assigned leads</th><th class="right">Unassigned</th>' +
+      '<th class="right">Drafts</th><th class="right">Sent</th><th class="right">Replies</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="7" class="dim">No offers yet.</td></tr>') + '</tbody></table></div>';
+  }
+
   function armyBoardHtml(A) {
     return '<div class="card"><div class="card-head"><h2>Leaderboard</h2><span class="small dim">&nbsp;this week</span></div>' +
-      (A.leaderboard.length ? '<table><thead><tr><th>#</th><th>Soldier</th><th>Rank</th><th class="right">Sent</th><th class="right">Replies</th>' +
+      (A.leaderboard.length ? '<table><thead><tr><th>#</th><th>Agent</th><th>Level</th><th class="right">Sent</th><th class="right">Replies</th>' +
         '<th class="right">Positive</th><th class="right">XP</th></tr></thead><tbody>' + A.leaderboard.map(function (r, i) {
           return '<tr><td>' + (i + 1) + '</td><td><b>' + h(r.name) + '</b></td><td>' + h(r.rank) + '</td><td class="right">' + num(r.sent) +
             '</td><td class="right">' + num(r.replies) + '</td><td class="right">' + num(r.positives) + '</td><td class="right">' + num(r.week_xp) + '</td></tr>';
-        }).join('') + '</tbody></table>' : '<div class="small dim">Nobody has fought yet.</div>') + '</div>';
+        }).join('') + '</tbody></table>' : '<div class="small dim">No sends yet.</div>') + '</div>';
   }
 
   function armyDoctrineHtml(A) {
     var rows = A.doctrine || [];
-    return '<div class="card"><div class="card-head"><h2>Doctrine</h2><span class="small dim">&nbsp;which angle earns replies, per offer · judged after ' +
+    return '<div class="card"><div class="card-head"><h2>What works</h2><span class="small dim">&nbsp;which angle earns replies, per offer · judged after ' +
       A.bandit_min + ' sends each</span></div>' +
       (rows.length ? '<table><thead><tr><th>Offer</th><th>Angle</th><th class="right">Sends</th><th class="right">Replies</th>' +
         '<th class="right">Positive</th><th class="right">Rate</th></tr></thead><tbody>' + rows.map(function (r) {
@@ -7486,16 +8576,16 @@
             '</td><td class="right">' + num(r.sends) + '</td><td class="right">' + num(r.replies) + '</td><td class="right">' + num(r.positives) +
             '</td><td class="right">' + Math.round(r.rate * 1000) / 10 + '%</td></tr>';
         }).join('') + '</tbody></table>' : '<div class="small dim">Every send is counted against its angle (' + A.angles.join(', ') +
-        '). Until each has ' + A.bandit_min + ' sends, soldiers rotate them; after that the best one gets most of the work.</div>') + '</div>';
+        '). Until each has ' + A.bandit_min + ' sends, agents rotate them; after that the best one gets most of the work.</div>') + '</div>';
   }
 
   function armyActivityHtml(A) {
     var icons = { send: '✉', followup: '↻', drafted: '✎', positive: '★', reply: '↩', not_now: '⏸', unsub: '⊘',
       bounce: '⚠', auto_reply: '⌛', rank: '▲', benched: '⛔', graduated: '🎓', recruited: '+', send_failed: '✕', unbenched: '↑' };
-    return '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Field log</h2></div>' +
+    return '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Activity</h2></div>' +
       ((A.events || []).length ? '<div class="list">' + A.events.map(function (e) {
         return '<div class="list-item" style="padding:5px 0"><div style="width:22px;text-align:center">' + (icons[e.kind] || '·') +
-          '</div><div class="grow small"><b>' + h(e.soldier_name || 'Army') + '</b> ' + h(e.kind.replace('_', ' ')) +
+          '</div><div class="grow small"><b>' + h(e.soldier_name || 'Team') + '</b> ' + h(e.kind.replace('_', ' ')) +
           (e.angle ? ' <span class="badge grey">' + h(e.angle) + '</span>' : '') + ' <span class="dim">' + h(e.detail || '') + '</span></div>' +
           '<div class="small dim nowrap">' + fmtWhen(e.ts) + '</div></div>';
       }).join('') + '</div>' : '<div class="small dim">Quiet so far.</div>') + '</div>';
@@ -7507,6 +8597,40 @@
     if (okText) toast(okText);
     return armyLoad(true);
   }
+  RA_ACTIONS.rebalance = function (b) {
+    b.disabled = true;
+    call('/api/army/rebalance', { offer_id: Number(b.dataset.id) }).then(function (res) {
+      armyAfter(res, res.ok ? 'Moved ' + num(res.moved || 0) + ' leads to this offer\'s agents' : '');
+    });
+  };
+  RA_ACTIONS['agent-show-all'] = function () {
+    var AV = RA.agentView || (RA.agentView = { offer: 0, q: '', all: false });
+    AV.all = !AV.all;
+    paintArmy();
+  };
+  RA_ACTIONS['rebalance-all'] = function (b) {
+    var A = RA.army || {};
+    var offers = (A.offers || []).filter(function (o) {
+      if (!Number(o.unassigned || 0)) return false;
+      return (A.soldiers || []).some(function (s) {
+        return s.offer_id === o.id && (s.state === 'active' || s.state === 'training') && s.mailbox_id > 0;
+      });
+    });
+    if (!offers.length) return toast('Every offer already has its leads assigned');
+    b.disabled = true; b.textContent = 'Balancing...';
+    var moved = 0, failed = '';
+    offers.reduce(function (chain, o) {
+      return chain.then(function () {
+        return call('/api/army/rebalance', { offer_id: o.id }).then(function (res) {
+          if (res.ok) moved += Number(res.moved || 0); else failed = res.error || failed;
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      b.disabled = false; b.textContent = 'Balance all offers';
+      toast('Moved ' + num(moved) + ' leads' + (failed ? ' · ' + failed : ''), failed ? 'err' : '');
+      armyLoad(true);
+    });
+  };
   RA_ACTIONS.openrouter = function (b) {
     var key = ($('#or-key') || {}).value || '';
     if (!key.trim()) return toast('Paste the OpenRouter key first', 'err');
@@ -7514,7 +8638,7 @@
     call('/api/army/openrouter', { api_key: key, model: ($('#or-model') || {}).value || '' }).then(function (res) {
       b.disabled = false;
       if (res.ok && res.test && !res.test.ok) toast('Saved, but the test failed: ' + res.test.error, 'err');
-      armyAfter(res, res.ok && res.test && res.test.ok ? 'OpenRouter connected - soldiers write with it now' : '');
+      armyAfter(res, res.ok && res.test && res.test.ok ? 'OpenRouter connected - agents write with it now' : '');
     });
   };
   RA_ACTIONS['openrouter-model'] = function () {
@@ -7539,25 +8663,25 @@
     var A = RA.army;
     if (!A.offers.length) return toast('Add an offer on the Radar first', 'err');
     openModal({
-      title: 'Deploy soldiers', wide: true,
-      subtitle: A.free_mailboxes.length + ' free mailbox(es) get a soldier each. Tick the offers they should sell.',
+      title: 'Add agents', wide: true,
+      subtitle: A.free_mailboxes.length + ' free mailbox(es) get an agent each. Tick the offers they should sell.',
       body: '<div class="list">' + A.offers.map(function (o) {
         return '<label class="check list-item" style="padding:6px 0"><input type="checkbox" data-dep-offer="' + o.id + '"' +
           (o.territory ? ' checked' : '') + '> <span class="grow"><b>' + h(o.name) + '</b> <span class="small dim">' + num(o.territory) +
-          ' approved companies · ' + num(o.soldiers) + ' soldier(s)</span></span></label>';
+          ' approved companies · ' + num(o.soldiers) + ' agent(s)</span></span></label>';
       }).join('') + '</div>' +
         '<div class="field mt"><label>How</label><select id="dep-mode">' +
-        '<option value="spread">Spread across the ticked offers (more soldiers where the territory is bigger)</option>' +
+        '<option value="spread">Spread across the ticked offers (more agents where the leads are)</option>' +
         '<option value="same">Everyone on the first ticked offer</option></select></div>' +
-        '<label class="check"><input type="checkbox" id="dep-reassign"> Also re-assign the soldiers I already have</label>',
-      footer: '<button class="btn" data-close>Cancel</button><button class="btn primary" id="dep-go">Deploy</button>',
+        '<label class="check"><input type="checkbox" id="dep-reassign"> Also re-assign the agents I already have</label>',
+      footer: '<button class="btn" data-close>Cancel</button><button class="btn primary" id="dep-go">Add agents</button>',
       onMount: function (root) {
         $('#dep-go', root).onclick = function () {
           var ids = $$('[data-dep-offer]', root).filter(function (c) { return c.checked; }).map(function (c) { return Number(c.dataset.depOffer); });
           if (!ids.length) return toast('Tick at least one offer', 'err');
           call('/api/army/deploy', { offer_ids: ids, mode: $('#dep-mode').value, reassign: $('#dep-reassign').checked }).then(function (res) {
             closeModal();
-            armyAfter(res, res.ok ? 'Deployed ' + res.created + ' new' + (res.reassigned ? ', re-assigned ' + res.reassigned : '') : '');
+            armyAfter(res, res.ok ? 'Added ' + res.created + ' new agent' + (res.reassigned ? ', re-assigned ' + res.reassigned : '') : '');
           });
         };
       }
@@ -7567,8 +8691,8 @@
     var A = RA.army;
     var boxes = s ? A.mailboxes : A.free_mailboxes;
     openModal({
-      title: s ? 'Edit ' + s.name : 'New soldier',
-      body: '<div class="row"><div class="field"><label>Callsign</label><input type="text" id="sf-name" value="' + h(s ? s.name : '') + '" placeholder="auto"></div>' +
+      title: s ? 'Edit ' + s.name : 'New agent',
+      body: '<div class="row"><div class="field"><label>Name</label><input type="text" id="sf-name" value="' + h(s ? s.name : '') + '" placeholder="auto"></div>' +
         '<div class="field"><label>Mailbox</label><select id="sf-box"' + (s ? ' disabled' : '') + '>' + boxes.map(function (b) {
           return '<option value="' + b.id + '"' + (s && s.mailbox_id === b.id ? ' selected' : '') + '>' + h(b.name) + ' · ' + h(b.from_email) + '</option>';
         }).join('') + '</select></div></div>' +
@@ -7592,22 +8716,25 @@
       }
     });
   }
-  RA_ACTIONS.recruit = function () { soldierForm(null); };
+  RA_ACTIONS.recruit = function () {
+    if (!RA.army.free_mailboxes.length) return toast('Every mailbox already has an agent. Add a mailbox first.', 'err');
+    soldierForm(null);
+  };
   RA_ACTIONS['edit-soldier'] = function (b) {
     soldierForm(RA.army.soldiers.filter(function (s) { return s.id === Number(b.dataset.id); })[0]);
   };
   RA_ACTIONS.dismiss = function (b) {
-    if (!window.confirm('Dismiss this soldier? Its XP is lost, its mailbox is freed and its drafts are dropped.')) return;
+    if (!window.confirm('Dismiss this agent? Its XP is lost, its mailbox is freed and its drafts are dropped.')) return;
     call('/api/army/soldier/delete', { id: Number(b.dataset.id) }).then(function (res) { armyAfter(res, 'Dismissed'); });
   };
   RA_ACTIONS.sstate = function (b) {
     call('/api/army/soldier/state', { id: Number(b.dataset.id), state: b.dataset.state }).then(function (res) { armyAfter(res, 'Done'); });
   };
   RA_ACTIONS['pause-all'] = function () {
-    call('/api/army/soldier/state', { everyone: true, state: 'paused' }).then(function (res) { armyAfter(res, 'Everyone paused'); });
+    call('/api/army/soldier/state', { everyone: true, state: 'paused' }).then(function (res) { armyAfter(res, 'All agents paused'); });
   };
   RA_ACTIONS['resume-all'] = function () {
-    call('/api/army/soldier/state', { everyone: true, state: 'active' }).then(function (res) { armyAfter(res, 'Back to work'); });
+    call('/api/army/soldier/state', { everyone: true, state: 'active' }).then(function (res) { armyAfter(res, 'All agents working'); });
   };
   RA_ACTIONS.turn = function (b) {
     b.disabled = true; b.textContent = 'Writing...';
@@ -7664,7 +8791,7 @@
     call('/api/army/draft/reject', { id: Number(b.dataset.id) }).then(function (res) { armyAfter(res, 'Rejected'); });
   };
   RA_ACTIONS['draft-never'] = function (b) {
-    if (!window.confirm('Reject and never contact this company from the Army?')) return;
+    if (!window.confirm('Reject and never contact this company from the agents?')) return;
     call('/api/army/draft/reject', { id: Number(b.dataset.id), never: true }).then(function (res) { armyAfter(res, 'Blocked'); });
   };
 
@@ -7765,11 +8892,11 @@
       railStat('To approve', num(t.drafts), t.queued ? num(t.queued) + ' queued to send' : '', t.drafts ? 'var(--amber)' : '', 'army') +
       '</div>' + (t.unread ? '<div class="rail-s" data-nav="inbox" style="cursor:pointer;margin-top:6px">✉ ' + num(t.unread) + ' unread in the inbox</div>' : '') + '</div>';
     // army
-    html += '<div class="rail-sec" data-nav="army" style="cursor:pointer"><div class="rail-h">Army <span class="badge ' + (A.total ? 'violet' : 'grey') + '">' +
-      num(A.total) + ' soldiers</span></div><div class="rail-s">' + num(A.active) + ' active · ' + num(A.training) + ' training' +
+    html += '<div class="rail-sec" data-nav="army" style="cursor:pointer"><div class="rail-h">Agents <span class="badge ' + (A.total ? 'violet' : 'grey') + '">' +
+      num(A.total) + ' agents</span></div><div class="rail-s">' + num(A.active) + ' working · ' + num(A.training) + ' learning' +
       (A.paused ? ' · ' + num(A.paused) + ' paused' : '') + (A.benched ? ' · <span style="color:var(--red)">' + num(A.benched) + ' benched</span>' : '') + '</div>';
     if (A.mission && A.mission.target) {
-      html += '<div class="rail-s" style="margin-top:4px">Mission ' + num(A.mission.progress) + '/' + num(A.mission.target) + ' positive' +
+      html += '<div class="rail-s" style="margin-top:4px">Weekly goal ' + num(A.mission.progress) + '/' + num(A.mission.target) + ' positive' +
         (A.mission.leader ? ' · ' + h(A.mission.leader) + ' leads' : '') + '</div><div class="progress" style="height:4px;margin-top:4px">' +
         '<div class="fill" style="background:var(--amber);width:' + Math.min(100, Math.round(100 * A.mission.progress / A.mission.target)) + '%"></div></div>';
     }
@@ -7785,8 +8912,8 @@
     var railOffers = d.offers || [];
     if (railOffers.length) {
       html += '<div class="rail-sec"><div class="rail-h" data-nav="radar" style="cursor:pointer">Offers</div>' + railOffers.map(function (o) {
-        return '<div class="rail-row" data-nav="radar"><span class="grow">' + h(o.name) + '</span><span class="dim" title="soldiers · approved companies · sent today · positive today">' +
-          o.soldiers + '⚔ · ' + num(o.territory) + ' · ' + num(o.sent_today) + '✉' + (o.positive_today ? ' · <b style="color:var(--green)">' + o.positive_today + '★</b>' : '') + '</span></div>';
+        return '<div class="rail-row" data-nav="radar"><span class="grow">' + h(o.name) + '</span><span class="dim" title="agents · leads · sent today · positive today">' +
+          o.soldiers + ' · ' + num(o.territory) + ' · ' + num(o.sent_today) + '✉' + (o.positive_today ? ' · <b style="color:var(--green)">' + o.positive_today + '★</b>' : '') + '</span></div>';
       }).join('') + '</div>';
     }
     // hot
@@ -7828,7 +8955,7 @@
   })();
 
 
-  var VIEWS = ['dashboard', 'radar', 'army', 'leads', 'osint', 'domains', 'sequences', 'inbox', 'automation', 'signals', 'results', 'brands', 'offers', 'match', 'social', 'ads', 'agent', 'mailboxes', 'settings'];
+  var VIEWS = ['dashboard', 'find', 'radar', 'army', 'leads', 'osint', 'domains', 'sequences', 'inbox', 'automation', 'signals', 'results', 'brands', 'offers', 'match', 'social', 'ads', 'agent', 'mailboxes', 'settings'];
 
   function go(view) {
     if (view === 'daily') view = 'dashboard';
@@ -7838,6 +8965,10 @@
     SOCIAL.rendered = false;
     if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
     if (view === 'leads') loadLeads();
+    if (view === 'find' && !state.find.db) {
+      call('/api/find/status').then(function (r) { state.find.db = r; render(); });
+    }
+    if (view === 'find' && !state.find.offers) loadFindOffers();
     if (view === 'domains') loadDomains().then(function () { render(); });
     if (view === 'settings' && !state.llmProviders) loadLlm();
     if (view === 'results') {
@@ -7892,8 +9023,13 @@
   var initial = (location.hash || '').replace('#', '');
   if (VIEWS.indexOf(initial) >= 0) state.view = initial;
   paintTheme();
+  if (state.view === 'find') render();
   refresh();
   if (state.view === 'leads') loadLeads();
   if (state.view === 'domains') loadDomains();
+  if (state.view === 'find' && !state.find.db) {
+    call('/api/find/status').then(function (r) { state.find.db = r; render(); });
+  }
+  if (state.view === 'find') loadFindOffers();
   setInterval(function () { if ($('#view') && state.view === 'dashboard') refresh(); }, 30000);
 })();

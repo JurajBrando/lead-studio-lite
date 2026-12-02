@@ -17,8 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import ads, brands, chat, connectors, crawl, daily, demo, dorks, domain_sources, hf_data, hotlist, hyros_air, importer, llm, mail, manyreach_api, match, mcp_client, metricool, net, oauth, offers, osint, osm, pipeline, progress, scheduler, site_read, tasks, treg, upgrades, verify, video
 from . import window
 from . import army, hunt, radar, rail
-from . import (artifacts, config, db, dnsniffer, domain_clean, instance, lead_clean, live_list,
-               mailboxes, picker, radar_brief)
+from . import (artifacts, config, db, dnsniffer, domain_clean, find_flow, finder, instance, lead_clean,
+               leadscm, live_list, mailboxes, picker, radar_brief)
 from .jobs import cc as cc_job
 from .jobs.base import Context, Job
 
@@ -335,7 +335,12 @@ def r_leads(q=""):
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     order = LEAD_SORTS.get(sort, LEAD_SORTS["newest"])
     if clause:
-        total = db.scalar("SELECT COUNT(*) FROM leads" + clause, tuple(args))
+        # A filtered count is a pass over tens of millions of rows (about a minute and a
+        # half on a 24 GB table). The same filter is asked for again on every page turn, so
+        # the answer is remembered until something changes the table (db.cache_clear).
+        key = "leads_total:%s|%r" % (clause, tuple(args))
+        total = db.cached(key, lambda: db.scalar("SELECT COUNT(*) FROM leads" + clause,
+                                                 tuple(args)), ttl=900)
     else:
         total = pipeline.lead_counts()["total"]      # shared with the dashboard, cached when slow
     items = db.rows("SELECT * FROM leads" + clause + " ORDER BY " + order +
@@ -1320,9 +1325,6 @@ def r_job_run(p):
     """Start a job. With async the request returns at once and Results shows it running."""
     key = (p.get("key") or "").strip()
     params = p.get("params") or None
-    if key in ("linkedin_download", "linkedin_to_leads"):
-        return {"ok": False, "error": "LinkedIn data comes with the leads.cm subscription.",
-                "offer_url": config.LINKEDIN_OFFER_URL}
     if not p.get("async"):
         return scheduler.run_job(key, trigger="manual", params=params)
     job = scheduler.registry.by_key(key)
@@ -1372,15 +1374,23 @@ def r_job_cancel(p):
 
 
 def r_linkedin_status(q):
-    """The leads.cm LinkedIn table is a paid subscription: the panel only offers the link."""
-    return {"ok": True, "unlocked": False, "offer_url": config.LINKEDIN_OFFER_URL, "exists": False,
-            "contacts": 0, "files_done": 0, "files_total": 0, "db_gb": 0, "free_gb": 0}
+    """What is in data/linkedin.db so far - the counts the LinkedIn panel polls."""
+    return leadscm.status()
 
 
 def r_linkedin_search(q):
-    """Pulling from the LinkedIn table needs the paid leads.cm subscription."""
-    return {"ok": False, "error": "LinkedIn data comes with the leads.cm subscription.",
-            "offer_url": config.LINKEDIN_OFFER_URL}
+    """The first rows a pull would take, read straight out of data/linkedin.db."""
+    if not leadscm.status()["exists"]:
+        return {"ok": False, "error": "Nothing downloaded yet - run the LinkedIn download first."}
+    try:
+        limit = int(q.get("limit") or 25)
+    except (TypeError, ValueError):
+        limit = 25
+    return {"ok": True, "rows": leadscm.search(
+        limit=max(1, min(200, limit)), countries_wanted=q.get("countries") or "",
+        statuses=q.get("statuses") or list(leadscm.DEFAULT_STATUSES),
+        titles=q.get("titles") or "", industries=q.get("industries") or "",
+        levels=q.get("levels") or "")}
 
 
 def r_jobs_live(q=None):
@@ -1717,6 +1727,71 @@ def r_brand_cases_csv(q):
                          row["title"], payload.get("score", ""), payload.get("has_mail", ""),
                          row["ts"], row["source_url"]])
     return buf.getvalue(), len(rows)
+
+
+def r_find_status(q=None):
+    return finder.status()
+
+
+def r_find_offers(q=None):
+    try:
+        return finder.offers()
+    except finder.FinderError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def r_find_analyze(p):
+    return finder.analyse(p.get("domain") or "")
+
+
+def r_find_search(p):
+    brief = p.get("brief") or {}
+    if not isinstance(brief, dict):
+        return {"ok": False, "error": "Send the profile first."}
+    try:
+        return finder.search(brief, limit=p.get("limit") or 50, offset=p.get("offset") or 0)
+    except finder.FinderError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def r_find_import(p):
+    return finder.import_leads(p.get("items") or [])
+
+
+def r_find_scan(p):
+    """Read any file on this computer and keep the rows that fit the open offer."""
+    paths = p.get("paths") or ([p.get("path")] if p.get("path") else [])
+    return find_flow.start_scan(paths, p.get("offer") or "", p.get("brief") or {},
+                                p.get("max_rows") or find_flow.MAX_SCAN_ROWS)
+
+
+def r_find_scan_status(q):
+    return find_flow.scan_status((q or {}).get("job_id") or "")
+
+
+def r_find_verify(p):
+    return find_flow.verify_items(p.get("items") or [], p.get("limit") or 200)
+
+
+def r_find_recover(p):
+    """Read the site of every invalid or missing address and keep the one that verifies."""
+    return find_flow.start_recover(p.get("items") or [],
+                                   p.get("limit") or find_flow.MAX_RECOVER)
+
+
+def r_find_recover_status(q):
+    return find_flow.recover_status((q or {}).get("job_id") or "")
+
+
+def r_find_auto(p):
+    """Stage the open list for this offer, then let its soldiers write and send."""
+    return find_flow.start_auto(p.get("offer") or "", p.get("items") or [],
+                                bool(p.get("send_now")), bool(p.get("stage_only")),
+                                p.get("limit") or find_flow.MAX_STAGE)
+
+
+def r_find_auto_status(q):
+    return find_flow.auto_status((q or {}).get("offer") or "")
 
 
 def r_offers(q=None):
@@ -2078,7 +2153,8 @@ def r_radar_assistant(p):
 
 
 def r_radar_hunt(p):
-    return hunt.start(int(p.get("offer_id") or 0), p.get("pull"), p.get("keep"))
+    return hunt.start(int(p.get("offer_id") or 0), p.get("pull"), p.get("keep"),
+                      full=bool(p.get("full")), auto_export=bool(p.get("auto_export")))
 
 
 def r_radar_stop(p=None):
@@ -2125,6 +2201,10 @@ def r_army_soldier_state(p):
 
 def r_army_deploy(p):
     return army.deploy(_ids(p.get("offer_ids")), mode=p.get("mode") or "spread", reassign=bool(p.get("reassign")))
+
+
+def r_army_rebalance(p):
+    return army.rebalance(int(p.get("offer_id") or 0))
 
 
 def r_army_turn(p):
@@ -2209,6 +2289,11 @@ ROUTES_GET = {
     "/api/brands": r_brands,
     "/api/brand/cases": r_brand_cases,
     "/api/offers": r_offers,
+    "/api/find/status": r_find_status,
+    "/api/find/offers": r_find_offers,
+    "/api/find/scan/status": r_find_scan_status,
+    "/api/find/recover/status": r_find_recover_status,
+    "/api/find/auto/status": r_find_auto_status,
     "/api/upgrades": r_upgrades,
     "/api/offer/matches": r_offer_matches,
     "/api/offer/connections": r_offer_connections,
@@ -2223,6 +2308,13 @@ ROUTES_GET = {
 
 ROUTES_POST = {
     "/api/radar/parse": r_radar_parse,
+    "/api/find/analyze": r_find_analyze,
+    "/api/find/search": r_find_search,
+    "/api/find/import": r_find_import,
+    "/api/find/scan": r_find_scan,
+    "/api/find/verify": r_find_verify,
+    "/api/find/recover": r_find_recover,
+    "/api/find/auto": r_find_auto,
     "/api/radar/offer": r_radar_offer,
     "/api/radar/card": r_radar_card,
     "/api/radar/assistant": r_radar_assistant,
@@ -2236,6 +2328,7 @@ ROUTES_POST = {
     "/api/army/soldier/delete": r_army_soldier_delete,
     "/api/army/soldier/state": r_army_soldier_state,
     "/api/army/deploy": r_army_deploy,
+    "/api/army/rebalance": r_army_rebalance,
     "/api/army/turn": r_army_turn,
     "/api/army/turn_all": r_army_turn_all,
     "/api/army/tick": r_army_tick,

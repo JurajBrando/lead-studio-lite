@@ -8,6 +8,7 @@ download writes, so the card shows one list whichever way the data arrived.
 Spec: https://app.manyreach.com/openapi/v2.json (v2.21.0 at the time of writing).
 """
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -63,6 +64,40 @@ def _request(path, params=None):
         if exc.code == 429:
             return {"ok": False, "error": "Manyreach rate limit hit (60 requests a minute). "
                                           "Wait a moment and try again."}
+        return {"ok": False, "error": "Manyreach answered HTTP %s: %s" % (exc.code, raw[:200])}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"ok": False, "error": "Could not reach Manyreach: %s" % exc}
+
+
+def _post(path, body, params=None, timeout=210):
+    """POST a JSON body and read the JSON answer - the write half of `_request`."""
+    token = key()
+    if not token:
+        return {"ok": False, "error": "No Manyreach API key yet - paste it first."}
+    url = BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+    request = urllib.request.Request(
+        url, data=json.dumps(body, default=str).encode("utf-8"), method="POST",
+        headers={"X-API-Key": token, "Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "User-Agent": "LeadStudioLite/%s (local app)" % config.VERSION})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return {"ok": True, "data": json.loads(response.read().decode("utf-8", "replace") or "{}")}
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            pass
+        if exc.code == 401:
+            return {"ok": False, "error": "Manyreach rejected that API key."}
+        if exc.code == 429:
+            return {"ok": False, "rate_limited": True,
+                    "error": "Manyreach rate limit hit (60 requests a minute)."}
+        if exc.code == 422:
+            return {"ok": False, "error": "Manyreach refused the batch: %s" % raw[:300]}
         return {"ok": False, "error": "Manyreach answered HTTP %s: %s" % (exc.code, raw[:200])}
     except (urllib.error.URLError, OSError) as exc:
         return {"ok": False, "error": "Could not reach Manyreach: %s" % exc}
@@ -184,7 +219,87 @@ def status():
                        "sequences": db.scalar(
                             "SELECT COUNT(*) FROM sequences WHERE name LIKE '[MR] %'")},
             "base_url": BASE,
-            "docs": "https://app.manyreach.com/api#v2"}
+            "docs": "https://app.manyreach.com/api#v2",
+            "leads_sync": dict(block.get("leads_sync") or {}),
+            "uploads": dict(block.get("uploads") or {})}
+
+
+# ------------------------------------------------------- prospects -> the leads table
+# /prospects is the CRM address book itself: one row per contact, the fields Manyreach shows
+# in its Prospects tab, `validationStatus` being Manyreach's own verdict on the address.
+PROSPECT_COLUMNS = ("email", "first_name", "last_name", "company", "title", "domain", "phone",
+                    "city", "country", "industry", "company_size", "website", "linkedin", "tags",
+                    "notes", "source", "status", "verify_status", "verify_detail", "created_ts",
+                    "updated_ts")
+VERIFY_MAP = {"valid": "valid", "invalid": "invalid", "catchall": "risky", "risky": "risky",
+              "disposable": "invalid", "unknown": "unverified", "unvalidated": "unverified"}
+INSERT_LEAD_SQL = ("INSERT OR IGNORE INTO leads (%s) VALUES (%s)" %
+                   (", ".join(PROSPECT_COLUMNS), ", ".join("?" for _ in PROSPECT_COLUMNS)))
+
+
+def prospects_page(page=1, limit=PAGE_SIZE):
+    """One page of the CRM address book. 1000 rows a page is the API's maximum."""
+    return _request("/prospects", {"page": max(1, int(page)),
+                                   "limit": max(1, min(PAGE_SIZE, int(limit)))})
+
+
+def _prospect_row(item, now):
+    """One Manyreach prospect as a `leads` row, or None when the address is unusable."""
+    email = str(item.get("email") or "").strip().lower()
+    if "@" not in email or email.startswith("@") or email.endswith("@") or len(email) > 320:
+        return None
+    # Manyreach prefixes every number with "ph:" and joins several with ";" - keep the first.
+    phone = str(item.get("phone") or "").replace("ph:", "").split(";")[0].strip()
+    tags = item.get("tags")
+    if isinstance(tags, (list, tuple)):
+        tags = ", ".join(str(t) for t in tags)
+    verdict = str(item.get("validationStatus") or "").strip()
+    domain = str(item.get("domain") or "").strip().lower() or email.rsplit("@", 1)[-1]
+    return {
+        "email": email,
+        "first_name": str(item.get("firstName") or "")[:120],
+        "last_name": str(item.get("lastName") or "")[:120],
+        "company": str(item.get("company") or "")[:200],
+        "title": str(item.get("jobPosition") or "")[:200],
+        "domain": domain[:200],
+        "phone": phone[:60],
+        "city": str(item.get("city") or "")[:120],
+        "country": str(item.get("country") or "")[:80],
+        "industry": str(item.get("industry") or "")[:120],
+        "company_size": str(item.get("companySize") or "")[:60],
+        "website": str(item.get("website") or "")[:300],
+        "linkedin": str(item.get("personalSocial") or "")[:300],
+        "tags": str(tags or "")[:300],
+        "notes": str(item.get("notes") or "")[:500],
+        "source": "manyreach",
+        "status": "new",
+        "verify_status": VERIFY_MAP.get(verdict.lower(), "unverified"),
+        "verify_detail": ("Manyreach: %s" % verdict) if verdict else "",
+        "created_ts": now, "updated_ts": now,
+    }
+
+
+def pull_leads(page=1, limit=PAGE_SIZE):
+    """Read one page of prospects and add the new addresses to `leads`.
+
+    `idx_leads_email` is unique and the insert ignores duplicates, so walking the same pages
+    again never rewrites a lead and never raises on an address that is already there.
+    """
+    answer = prospects_page(page=page, limit=limit)
+    if not answer["ok"]:
+        return answer
+    data = answer["data"]
+    items = data.get("items") or []
+    now = db.now()
+    rows = [row for row in (_prospect_row(item, now) for item in items) if row]
+    added = 0
+    if rows:
+        values = [tuple(row[column] for column in PROSPECT_COLUMNS) for row in rows]
+        cursor = db.transaction(lambda c: c.executemany(INSERT_LEAD_SQL, values))
+        added = max(0, int(cursor.rowcount or 0))
+    return {"ok": True, "page": int(page), "seen": len(items), "usable": len(rows),
+            "added": added, "skipped": len(rows) - added,
+            "total": int((data.get("pagination") or {}).get("totalItems") or 0)}
 
 
 # ------------------------------------------------------- into the app itself
@@ -376,3 +491,161 @@ def import_into_app():
             "mailboxes_without_password": no_password, "sequences": added_sequences,
             "sequences_updated": updated_sequences,
             "sequences_skipped": skipped_sequences}
+
+
+# ------------------------------------------------------- Leads -> prospects (bulk upload)
+# POST /prospects/bulk is an upsert keyed on the address: an address Manyreach has never seen
+# is inserted, one it already holds is updated in place. The same call therefore uploads a lead
+# and enriches the copy already in the CRM.
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def is_valid_email(email):
+    email = str(email or "").strip()
+    if "@" not in email or len(email) > 256:
+        return False
+    if any(char in email for char in " \t()<>,;\n"):
+        return False
+    local, _, domain = email.rpartition("@")
+    return bool(local) and "." in domain
+
+
+def _doc(raw):
+    """A domain row's `data` column as {field: [text, ...]} - the shape the exporter uses."""
+    try:
+        doc = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out = {}
+    for key, value in doc.items():
+        if isinstance(value, (list, tuple)):
+            cleaned = [str(v) for v in value if v not in (None, "")]
+        elif value in (None, ""):
+            cleaned = []
+        else:
+            cleaned = [str(value)]
+        if cleaned:
+            out[key] = cleaned
+    return out
+
+
+def _texts(value):
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    text = str(value or "").strip()
+    return [text] if text else []
+
+
+def emails_in_record(record):
+    """Every valid address any field of a domain record holds, deduplicated."""
+    found, seen = [], set()
+    for values in record.values():
+        for value in _texts(values):
+            for email in EMAIL_RE.findall(value):
+                lowered = email.lower()
+                if lowered not in seen and is_valid_email(lowered):
+                    seen.add(lowered)
+                    found.append(lowered)
+    return found
+
+
+def _put(prospect, key, value, limit):
+    text = str(value or "").strip()
+    if text:
+        prospect[key] = text[:limit]
+
+
+def _site(value):
+    text = str(value or "").strip()
+    if text and not text.lower().startswith("http"):
+        text = "https://" + text
+    return text
+
+
+def _first(record, keys):
+    for key in keys:
+        values = _texts(record.get(key))
+        if values:
+            return values[0]
+    return ""
+
+
+def prospect_from_lead(row):
+    """One `leads` row as a Manyreach prospect (new address inserted, known one updated)."""
+    email = str(row.get("email") or "").strip().lower()
+    prospect = {"email": email[:256]}
+    _put(prospect, "domain", str(row.get("domain") or "").strip().lower()
+         or email.rpartition("@")[2], 180)
+    _put(prospect, "firstName", row.get("first_name"), 512)
+    _put(prospect, "lastName", row.get("last_name"), 512)
+    _put(prospect, "company", row.get("company"), 512)
+    _put(prospect, "jobPosition", row.get("title"), 512)
+    _put(prospect, "phone", row.get("phone"), 512)
+    _put(prospect, "city", row.get("city"), 512)
+    _put(prospect, "country", row.get("country"), 512)
+    _put(prospect, "industry", row.get("industry"), 512)
+    _put(prospect, "companySize", row.get("company_size"), 32)
+    _put(prospect, "website", _site(row.get("website")), 512)
+    _put(prospect, "personalSocial", row.get("linkedin"), 512)
+    notes = "; ".join(part for part in (row.get("description"), row.get("notes")) if part)
+    _put(prospect, "notes", notes, 6000)
+    # The app's own bookkeeping rides along in spare custom fields, so it shows in the CRM.
+    _put(prospect, "custom1", row.get("tags"), 2000)
+    _put(prospect, "custom2", row.get("source"), 2000)
+    _put(prospect, "custom3", row.get("verify_detail"), 2000)
+    return prospect
+
+
+_TAKEN = ("company", "company_name", "name", "business", "website", "url", "site", "web",
+          "phone", "telephone", "tel", "phone_number", "city", "town", "location",
+          "country", "country_code", "industry", "industry_name", "sector", "category",
+          "email", "domain")
+
+
+def prospect_from_domain(domain, record, email):
+    """A domain record plus one address, as a Manyreach prospect (the exporter's own mapping)."""
+    prospect = {"email": email[:256], "domain": str(domain or "").strip().lower()[:180]}
+    _put(prospect, "company", _first(record, ("company", "company_name", "name", "business")), 512)
+    _put(prospect, "website", _site(_first(record, ("website", "url", "site", "web"))), 512)
+    _put(prospect, "phone", _first(record, ("phone", "telephone", "tel", "phone_number")), 512)
+    _put(prospect, "city", _first(record, ("city", "town", "location")), 512)
+    _put(prospect, "country", _first(record, ("country", "country_code")), 512)
+    _put(prospect, "industry", _first(record, ("industry", "industry_name", "sector", "category")), 512)
+    prefix = email.split("@")[0]
+    parts = [part for part in prefix.split(".") if part]
+    _put(prospect, "firstName", (parts[0] if parts else prefix).capitalize(), 512)
+    if len(parts) > 1:
+        _put(prospect, "lastName", parts[-1].capitalize(), 512)
+    slot = 1
+    for key, values in record.items():
+        if slot > 20:
+            break
+        if key in _TAKEN or not values:
+            continue
+        joined = "; ".join(text[:100] for text in _texts(values)[:5])
+        if joined:
+            prospect["custom%d" % slot] = joined[:2000]
+            slot += 1
+    return prospect
+
+
+def bulk_upload(prospects, list_id=None, campaign_id=None):
+    """POST /prospects/bulk - up to 100 prospects a call, upserted on the address."""
+    rows = [p for p in (prospects or []) if str(p.get("email") or "").strip()][:100]
+    if not rows:
+        return {"ok": True, "sent": 0, "inserted": 0, "updated": 0, "duplicates": 0}
+    params = {}
+    if list_id:
+        params["listId"] = int(list_id)
+    if campaign_id:
+        params["campaignId"] = int(campaign_id)
+    answer = _post("/prospects/bulk", {"prospects": rows}, params)
+    if not answer["ok"]:
+        return answer
+    data = answer["data"] or {}
+    return {"ok": True, "sent": len(rows),
+            "inserted": int(data.get("prospectsInserted") or 0),
+            "updated": int(data.get("prospectsUpdated") or 0),
+            "duplicates": int(data.get("duplicatesInBatch") or 0)}

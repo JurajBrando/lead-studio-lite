@@ -268,7 +268,10 @@ def domain_of(value):
     if "@" in v and "/" not in v:
         v = v.rsplit("@", 1)[-1]
     if "://" in v:
-        v = urllib.parse.urlsplit(v).netloc
+        try:
+            v = urllib.parse.urlsplit(v).netloc
+        except ValueError:
+            return ''
     v = v.split("/")[0].split(":")[0]
     v = re.sub(r"^www\.", "", v)
     v = v.rstrip(".")

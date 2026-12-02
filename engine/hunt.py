@@ -13,11 +13,14 @@ Stages (each one cheaper than the next, so the expensive ones see few companies)
 
 Approving is always a person's click. Nothing here sends mail.
 """
+import csv
 import json
+import os
 import re
 import threading
 import time
 import traceback
+import heapq
 from concurrent.futures import ThreadPoolExecutor
 
 from . import config, crawl, daily, db, net, offers, qualify, radar, verify
@@ -25,7 +28,10 @@ from . import config, crawl, daily, db, net, offers, qualify, radar, verify
 HUNT_KEEP_HISTORY = 12
 APPROVE_MIN_CONFIDENCE = 30
 PULL_BUDGET_SECONDS = 25
+FULL_SCAN_SECONDS = 3600
 CHUNK = 50000
+# "Pull all" has no number to type, but the pool still has to fit in memory.
+PULL_ALL_MAX = 100000
 
 RUN = {"running": False, "hunt_id": 0, "phase": "", "progress": 0.0, "cancel": False, "error": ""}
 RUN_LOCK = threading.Lock()
@@ -63,6 +69,19 @@ def _cancelled():
 
 def _domain(value):
     return net.domain_of(value or "") or ""
+
+
+def _limit(raw, default, lo, hi):
+    """A capped number, or "all" when the person asked for no limit."""
+    if isinstance(raw, str) and raw.strip().lower() in ("all", "*"):
+        return "all"
+    try:
+        value = int(raw) if raw not in (None, "") else int(default)
+    except (TypeError, ValueError):
+        value = int(default)
+    if value <= 0:
+        value = int(default)
+    return max(lo, min(hi, value))
 
 
 # ------------------------------------------------------------------ offer cards
@@ -241,6 +260,53 @@ def _scan_leads(card, want, skip, seen, offer_id, budget):
     return out, pos
 
 
+def _scan_leads_full(card, want, skip, seen, offer_id, budget, weights=None):
+    # Every row of the leads table once, keeping the best `want` by the card own rank.
+    include = radar.include_terms(card)
+    clause, args = _like_clause(('industry', 'company', 'description', 'tags', 'title'), include)
+    countries = radar.card_countries(card)
+    top = db.scalar('SELECT MAX(id) FROM leads', default=0) or 0
+    if not top:
+        return [], 0
+    pos, scanned, seq = 0, 0, 0
+    deadline = time.time() + budget
+    heap, heap_domains = [], set()
+    while pos < top and time.time() < deadline and not _cancelled():
+        hi = pos + CHUNK
+        rows = db.rows('SELECT ' + LEAD_COLS + ' FROM leads WHERE id>? AND id<=? AND status=? '
+                       'AND (domain<>? OR website<>? OR email<>?) AND ' + clause,
+                       (pos, hi, 'new', '', '', '') + tuple(args))
+        scanned += hi - pos
+        for lead in rows:
+            try:
+                company = _company_from_lead(lead)
+                d = company['domain']
+                if not d or d in skip or d in seen or d in heap_domains:
+                    continue
+                if countries and radar.country_of(company) not in countries:
+                    continue
+                ranked = radar.rank(radar.score(company, card, weights, db.now()))
+            except Exception:
+                continue
+            seq += 1
+            if len(heap) < want:
+                heapq.heappush(heap, (ranked, seq, company))
+                heap_domains.add(d)
+            elif ranked > heap[0][0]:
+                _, _, gone = heapq.heapreplace(heap, (ranked, seq, company))
+                heap_domains.discard(gone['domain'])
+                heap_domains.add(d)
+        pos = hi
+        frac = min(1.0, float(pos) / float(top))
+        _phase('scanning the whole database - %s rows - %d%%' % (format(scanned, ','), int(100 * frac)),
+               0.03 + 0.06 * frac)
+    out = [c for _, _, c in sorted(heap, key=lambda item: -item[0])]
+    for company in out:
+        seen.add(company['domain'])
+    kv_set('radar_cursor_leads_%d' % offer_id, 0)
+    return out, scanned
+
+
 def _scan_domains(card, want, skip, seen, offer_id, budget):
     include = radar.include_terms(card)
     if not include:
@@ -276,11 +342,13 @@ def _scan_domains(card, want, skip, seen, offer_id, budget):
     return out
 
 
-def pull(hunt, card, offer_id):
+def pull(hunt, card, offer_id, weights=None):
     countries = radar.card_countries(card)
     include = radar.include_terms(card)
     exclude = radar.exclude_terms(card)
-    limit = int(hunt["params"].get("pull", radar.DEFAULT_PULL))
+    raw_limit = hunt["params"].get("pull", radar.DEFAULT_PULL)
+    limit = PULL_ALL_MAX if raw_limit == "all" else int(raw_limit)
+    full = bool(hunt["params"].get("full"))
     skip = _skip_domains()
     out, seen = [], set()
     sources = {"signals": 0, "leads": 0, "catalogue": 0}
@@ -313,7 +381,12 @@ def pull(hunt, card, offer_id):
         admit(company, "signals")
     if len(out) < limit and not _cancelled():
         _phase("searching your leads", 0.06)
-        rows, _ = _scan_leads(card, limit - len(out), skip, seen, offer_id, PULL_BUDGET_SECONDS)
+        if full:
+            rows, scanned = _scan_leads_full(card, limit - len(out), skip, seen, offer_id,
+                                             FULL_SCAN_SECONDS, weights)
+            hunt["funnel"]["scanned"] = scanned
+        else:
+            rows, _ = _scan_leads(card, limit - len(out), skip, seen, offer_id, PULL_BUDGET_SECONDS)
         for company in rows:
             if len(out) >= limit:
                 break
@@ -527,6 +600,38 @@ def _slim(rows):
     return out
 
 
+EXPORT_FIELDS = ("email", "company", "domain", "website", "first_name", "last_name", "title",
+                 "industry", "country", "city", "score", "rank", "email_confidence",
+                 "email_source", "why", "angle")
+
+
+def _slug(value, limit=40):
+    text = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    return text[:limit] or "offer"
+
+
+def export_ideal(hunt, offer):
+    """Write the passing companies that have an address, one CSV per offer."""
+    rows = [r for r in (hunt.get("rows") or []) if r.get("pass") and r.get("email")]
+    rows.sort(key=lambda r: -float(r.get("rank") or 0))
+    folder = os.path.join(config.DATA_DIR, "hunt_exports")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        name = "offer_%d_%s_ideal_leads.csv" % (int(offer["id"]), _slug(offer.get("name")))
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=EXPORT_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            for row in rows:
+                record = {key: row.get(key, "") for key in EXPORT_FIELDS}
+                record["company"] = row.get("name", "")
+                record["website"] = ("https://" + row["domain"]) if row.get("domain") else ""
+                writer.writerow(record)
+    except OSError as exc:
+        return {"ok": False, "error": "Could not write the export: %s" % exc}
+    return {"ok": True, "rows": len(rows), "path": os.path.relpath(path, config.APP_DIR)}
+
+
 def _save(hunt):
     db.update("hunts", hunt["id"], {
         "status": hunt["status"], "finished_ts": hunt.get("finished_ts", 0),
@@ -547,7 +652,7 @@ def _run(hunt, offer, card, weights):
         if view["buyer_role"] or view["use_cases"]:
             _phase("targeting %s - %s" % (view["buyer_role"] or "the companies the read fits",
                                           ", ".join(view["use_cases"][:3]) or "the card's words"), 0.02)
-        pool = pull(hunt, card, offer["id"])
+        pool = pull(hunt, card, offer["id"], weights)
         hunt["funnel"]["pulled"] = len(pool)
         if not pool:
             hunt["note"] = ("Nothing matched the card. Loosen the countries or industries, run the "
@@ -577,10 +682,12 @@ def _run(hunt, offer, card, weights):
             company["rank"] = radar.rank(scored)
             scored_rows.append(company)
         scored_rows.sort(key=lambda r: -r["rank"])
-        keep = int(hunt["params"].get("keep", radar.DEFAULT_KEEP))
-        if len(scored_rows) > keep:
-            hunt["dropped"]["below the top %d" % keep] = len(scored_rows) - keep
-            scored_rows = scored_rows[:keep]
+        keep = hunt["params"].get("keep", radar.DEFAULT_KEEP)
+        if keep != "all":
+            keep = int(keep)
+            if len(scored_rows) > keep:
+                hunt["dropped"]["below the top %d" % keep] = len(scored_rows) - keep
+                scored_rows = scored_rows[:keep]
         hunt["funnel"]["kept"] = len(scored_rows)
         _phase("reading %d sites and finding addresses" % len(scored_rows), 0.45)
         deep(hunt, scored_rows, card, weights, offer["name"])
@@ -590,6 +697,14 @@ def _run(hunt, offer, card, weights):
         scored_rows.sort(key=lambda r: (not r.get("pass"), not r.get("email"), -r.get("rank", 0)))
         hunt["funnel"]["with_email"] = sum(1 for r in scored_rows if r.get("email"))
         hunt["rows"] = _slim(scored_rows)
+        if hunt["params"].get("auto_export") and not _cancelled():
+            _phase("exporting the ideal leads", 0.99)
+            exported = export_ideal(hunt, offer)
+            if exported.get("ok"):
+                line = "Exported %d ideal leads to %s" % (exported["rows"], exported["path"])
+            else:
+                line = exported.get("error") or "The export failed."
+            hunt["note"] = (hunt.get("note") + " " + line).strip() if hunt.get("note") else line
     finally:
         hunt["finished_ts"] = db.now()
         if RUN.get("error"):
@@ -601,7 +716,7 @@ def _run(hunt, offer, card, weights):
         _save(hunt)
 
 
-def start(offer_id, pull_n=None, keep_n=None):
+def start(offer_id, pull_n=None, keep_n=None, full=False, auto_export=False):
     offer, card, weights = card_for(int(offer_id or 0))
     if not offer:
         return {"ok": False, "error": "Add or pick an offer first - the hunt works from its card."}
@@ -622,8 +737,9 @@ def start(offer_id, pull_n=None, keep_n=None):
         if RUN["running"]:
             return {"ok": False, "error": "A hunt is already running."}
         RUN.update({"running": True, "phase": "starting", "progress": 0.0, "cancel": False, "error": ""})
-    params = {"pull": max(50, min(20000, int(pull_n or radar.DEFAULT_PULL))),
-              "keep": max(10, min(1000, int(keep_n or radar.DEFAULT_KEEP)))}
+    params = {"pull": _limit(pull_n, radar.DEFAULT_PULL, 50, 20000),
+              "keep": _limit(keep_n, radar.DEFAULT_KEEP, 10, 1000),
+              "full": bool(full), "auto_export": bool(auto_export)}
     view = radar.assistant_view(card)
     params["targeting"] = {"buyer_role": view["buyer_role"], "use_cases": view["use_cases"][:4],
                            "needs": view["needs"][:4], "source": view["source"],

@@ -198,6 +198,12 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", Consol
 .card-head .spacer { flex: 1; }
 .card-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 
+.fold > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before { content: '▸'; color: var(--muted); font-size: 12px; }
+.fold[open] > summary::before { content: '▾'; }
+.fold > summary + .details-body { margin-top: 14px; }
+
 .kpi .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
 .kpi .value { font-size: 27px; font-weight: 700; letter-spacing: -.02em; margin-top: 4px; }
 .kpi .delta { font-size: 12px; color: var(--dim); margin-top: 2px; }
@@ -241,6 +247,31 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 textarea { resize: vertical; min-height: 110px; line-height: 1.6; }
 .row { display: flex; gap: 10px; }
 .row > * { flex: 1; min-width: 0; }
+.row > .shrink { flex: 0 0 auto; }
+.find-why { max-width: 300px; }
+.find-why span {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.find-why .blocker { color: var(--dim); font-size: 11px; margin-top: 2px; opacity: .8; }
+.find-offers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.find-offer {
+  text-align: left; background: #0d1016; color: var(--text); font: inherit;
+  border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; cursor: pointer;
+}
+.find-offer:hover { border-color: var(--accent); }
+.find-offer.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.find-offer-name { display: block; font-size: 13px; font-weight: 550; }
+.find-offer-n { display: block; font-size: 11.5px; color: var(--dim); margin-top: 3px; }
+.find-or {
+  margin: 14px 0 8px; font-size: 11px; text-transform: uppercase;
+  letter-spacing: .05em; color: var(--dim);
+}
+.fit-rank {
+  display: inline-block; min-width: 34px; margin-right: 7px; padding: 1px 6px;
+  border-radius: 6px; background: var(--accent-soft); color: var(--accent);
+  font-size: 11px; font-weight: 600; text-align: center;
+}
 .check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); cursor: pointer; }
 .check input { width: 15px; height: 15px; accent-color: var(--accent); }
 
@@ -377,6 +408,16 @@ table.campaigns tbody tr + tr { border-top: 1px solid var(--line); }
 
 .progress { height: 6px; background: var(--panel-3); border-radius: 6px; overflow: hidden; margin-top: 10px; }
 .progress .fill { height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+
+/* Leads: the thin bar under the search row while a filter search is running. */
+.lead-progress { height: 3px; margin: 8px 0 4px; background: var(--panel-3); border-radius: 3px; overflow: hidden; }
+.lead-progress[hidden] { display: none; }
+.lead-progress .fill { width: 40%; height: 100%; border-radius: 3px; background: var(--accent);
+  animation: lead-sweep 1.1s ease-in-out infinite; }
+@keyframes lead-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
 
 .callout {
   border: 1px solid var(--line); border-left: 3px solid var(--amber); background: var(--panel-2);
@@ -617,3 +658,12 @@ body:not(.rail-closed) #rail-toggle { right: 268px; }
   .rail { position: fixed; right: 0; top: 0; width: 300px; z-index: 25; box-shadow: var(--shadow); }
   body:not(.rail-closed) .shell { grid-template-columns: 236px 1fr 0; }
 }
+
+/* Find flow: scan a file, verify the list, start the automatic system */
+.find-actions { flex-wrap: wrap; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.find-flow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.find-flow .small { color: var(--muted); }
+.find-flow .small.err { color: var(--red); }
+.find-flow.auto { border-color: rgba(91, 140, 255, .35); background: var(--accent-soft); }
+.find-flow .btn.sm { margin-left: auto; }

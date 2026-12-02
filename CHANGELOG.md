@@ -1,7 +1,78 @@
 ## [Unreleased]
 
+### Changed
+
+- **Every email ends with a signature and an unsubscribe line** (`engine/army.py`, `engine/pipeline.py`,
+  `ui/app.js`). Settings > Your details has a **Signature** field (per-mailbox signatures still win);
+  left blank, the signature falls back to the sender's name and the sending address.
+  The signature is now part of the composed body, so drafts show exactly what will be sent. Every
+  send also carries an unsubscribe line - the token link when a public tracking address is set,
+  otherwise a working `mailto:<sender>?subject=unsubscribe` - and a second line is never appended.
+  The same rules apply to sequence emails, not just the Agents tab.
+- **Cold emails now open on a fact about the company, not on the savings pitch** (`engine/army.py`).
+  Both the AI writer and the template fallback follow one shape: greet the contact, one exact
+  detail from their site ("I saw <company> offers ..."), "I'm <name>, an affiliate for <brand>"
+  (the sender only recommends the product and never implies they work for the brand) plus one short
+  sentence on what the product does, **one** supporting sentence on possible savings or extra
+  revenue, then a plain "Could I send over a few short written ideas?". Savings are framed as a
+  possibility ("That could ...") and never carry the subject or the body. A per-offer
+  `MONEY_HINTS` table gives each of the nine offers its own client-side money angle (e.g. Dermis:
+  recover bookings from after-hours enquiries; Ataraxis: offshore VA at a fraction of a local
+  salary), and the affiliate commission / revenue share is explicitly excluded from the copy.
+  The first email carries **no affiliate link and no footer** - the sender names themselves as an
+  affiliate, which is the disclosure, and a link-free first message lands better. Any URL the
+  writer slips in is stripped. Follow-ups still carry the link and its disclosure.
+  The template fallback no longer sends the old generic `pitch_body` - it builds the same
+  structure deterministically, so a failing AI writer cannot fall back to an off-template email.
+- **Agents tab: each agent owns its mailbox, offer and leads** (`ui/app.js`, `engine/army.py`).
+  The Army page is now **Agents**: a header that says what an agent is, four summary tiles
+  (agents, leads waiting, drafts, sent today), and a sending-pace line that shows the real
+  bottleneck (about 120 emails/day at the 5-minute tick versus the mailboxes' 3,545/day).
+  **Leads by offer** shows agents, assigned leads, unassigned leads, drafts, sends and replies
+  for each offer, with **Balance** and **Balance all offers** handing only that offer's
+  unassigned leads to its own agents. Agent cards show the mailbox, offer, own leads, drafts,
+  today's allowance and a clear **mailbox off** badge, and the list starts at 24 cards with
+  offer/search filters and **Show all**. Drafts to review sit above the agent list; the old
+  ranks, mission, leaderboard, doctrine and field log moved into a collapsed
+  **Progress & learning** panel, and the writer/sending toggles into a collapsed **Settings**
+  panel. Backend: `army_source_contacts.soldier_id` keeps a lead with its agent,
+  `/api/army/rebalance` assigns one offer's unassigned leads evenly, and
+  `engine/find_flow.py` assigns scanned leads to the least-loaded agent for the offer.
+
 ### Added
 
+- **Find clients: scan any file, verify in place, and run the whole loop from one button**
+  (`engine/find_flow.py`). With an offer open, **Scan files for leads** reads any CSV, TSV, TXT,
+  Excel, JSON, Parquet, DuckDB or SQLite file on the computer, scores every row against that
+  offer's industries, keywords and roles, and merges the matches into the list already on screen;
+  DuckDB and SQLite sources that carry `offer`/`offer_id` columns are prefiltered in SQL. **Verify
+  emails** runs the same syntax, typo-domain, disposable, role-account and MX checks as the Leads
+  tab over the open list and writes the verdict back to each lead row. **Start the automatic
+  system** stages the list for the offer, reads the companies' websites, has the offer's soldiers
+  write a unique email each, sends from the offer's mailboxes and keeps watching replies - queue
+  drafts for review, or send automatically (that choice turns off draft review for the whole
+  Army, and the Army still writes in batches on its tick).
+- **Find clients: a verified list turns into two one-click actions** (`engine/find_flow.py`).
+  After **Verify emails**, the page offers **Send N valid to the automatic system**, which stages
+  only the addresses that passed - the risky and invalid ones stay out - and then writes, sends
+  and monitors exactly as the normal flow does. **Find emails from websites (N)** starts a
+  background job for the invalid or missing addresses: it reads each company's site (robots-aware,
+  following the contact pages), tries the addresses it finds in order, keeps the first one that
+  verifies, and writes it back into the open list with a fresh valid/risky badge, so the same list
+  can be sent right after. Sites are read at most three pages each, five candidates verified per
+  site, and the job reports progress per domain.
+- **Leads: bare domains are exported and cleared in one pass** (`engine/lead_bare.py`, job
+  `leads_bare`, Leads > Bare domains). A row whose only content is a domain - no email, no
+  company, no website, no phone - cannot start a conversation, but the domain is exactly
+  what an enrichment pass outside the app wants. The export writes one line per domain with
+  the number of rows that carried it (CSV) or the plain list (TXT) into
+  `data/bare_domains/` and changes nothing. Export and delete writes the whole file first
+  and removes exactly those rows only once it is complete; they are quarantined whole, so
+  Allow them back returns them. The walk reads bounded id windows like the cleaner, keeps
+  at most half a million domains in memory and merges sorted chunks, so tens of millions of
+  rows export in flat memory; a Cancel or a filling disk stops before anything is removed.
+  The quarantine copy can be turned off when disk is short - the panel then warns that the
+  removal cannot be undone.
 - **Radar: the Assistant read works on any website, and every hunt starts from the whole job
   history.** Page text now drops HTML comments, `<script>` / `<style>` / template blocks and
   tag fragments whose quoted attributes contain `>` - the leak that turned a shop's Alpine.js

@@ -274,10 +274,15 @@ def send_for_enrollment(en, box=None):
 
     token = secrets.token_hex(8)
     pixel, unsub = _tracking_urls(s, token)
-    signature = (box.get("signature") or "").strip()
+    signature = ((box.get("signature") or "").strip() or (s.get("signature") or "").strip() or
+                 "\n".join(x for x in ((box.get("from_name") or "").strip(),
+                                       (box.get("from_email") or "").strip()) if x))
     if signature and signature not in body:
         body = body.rstrip() + "\n\n" + signature
-    if unsub:
+    if not unsub:
+        frm = (box.get("from_email") or "").strip()
+        unsub = ("mailto:%s?subject=unsubscribe" % frm) if frm else ""
+    if unsub and "Unsubscribe:" not in body:
         body = body.rstrip() + "\n\n--\nUnsubscribe: %s" % unsub
     html = mail.plain_to_html(body, track_url=pixel)
 

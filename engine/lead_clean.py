@@ -95,6 +95,25 @@ def _free_sql():
     return " OR ".join(parts)
 
 
+def _bare_condition():
+    """The row that is nothing but a domain: no email, company, site, phone or profile.
+
+    One definition for every pass that touches these rows - the cleaner above and the
+    bare-domain export - so a row can never be exported by one and left alone by the other.
+    The domain itself has to be there: a row with no email, no company and no domain at all
+    is the empty lead below, not a bare domain.
+    """
+    return ("(" + _blank("email") + " AND " + _blank("company")
+            + " AND trim(coalesce(domain,'')) NOT IN (%s)" % _PLACEHOLDER_SQL
+            + " AND " + _blank("website") + " AND " + _blank("phone")
+            + " AND lower(coalesce(linkedin,'')) NOT LIKE '%linkedin.com%')")
+
+
+def bare_condition():
+    """Public spelling of the rule, for modules that walk the same rows."""
+    return _bare_condition()
+
+
 def _candidate_sql():
     """Rows worth a Python look, so the walk does not build 65M dicts to find a few million."""
     free = _free_sql()

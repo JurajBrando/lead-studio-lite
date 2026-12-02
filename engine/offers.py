@@ -256,6 +256,8 @@ def match_counts(min_score=2):
 def _fields(offer, lead):
     settings = config.load_settings()
     fields = mail.lead_fields(lead or {})
+    if not (fields.get("company") or "").strip():
+        fields["company"] = (lead or {}).get("domain") or "your company"
     fields.update({
         "offer_name": offer.get("name") or "",
         "offer_description": offer.get("description") or "",

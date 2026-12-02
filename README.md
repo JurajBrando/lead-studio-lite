@@ -62,6 +62,21 @@ inbox permissions, or anyone looking for a managed data vendor.
   `United States of America` are one country.
 - **Verify before you send** — syntax, typo domains, disposable providers, role accounts (`info@`),
   MX records (`dnspython` → `nslookup` fallback), optional live SMTP probe.
+- **Find clients, then run the whole loop from one page** - pick an offer and the DuckDB export
+  lists the companies that already fit it. **Scan files for leads** scores any CSV, Excel, JSON,
+  Parquet, DuckDB or SQLite file against that offer and merges the matches into the open list;
+  **Verify emails** checks the list in place; **Start the automatic system** stages the list for
+  the offer's agents, reads each company's site, writes a unique email, sends it from the
+  offer's mailboxes and keeps watching replies. After a verify, **Send N valid** stages only the
+  addresses that passed, and **Find emails from websites** reads each invalid or missing lead's
+  site, keeps the first address that verifies, and puts it back in the list.
+- **Emails built on one fact, not a pitch** - every cold email opens with one exact detail from the
+  company's site, introduces the sender as an independent affiliate for the brand (never as an
+  employee) with one short sentence on what the product does,
+  adds a single supporting line on possible savings or extra revenue, and closes with a plain
+  "Could I send over a few short written ideas?". Each offer has its own savings angle, the
+  savings never become the subject, and the affiliate commission is never mentioned. The
+  template fallback follows the same shape, so a failed AI call cannot send an off-template email.
 - **Sequences** — unlimited steps, per-step delays, merge fields with fallbacks
   (`{{first_name|there}}`), automatic stop on reply.
 - **Many mailboxes, one queue, one inbox** — every active mailbox is in the rotation: a send goes

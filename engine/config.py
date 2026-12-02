@@ -45,6 +45,7 @@ DEFAULTS = {
     "onboarded": False,
     "company_name": "",
     "sender_name": "",
+    "signature": "",
     "contact_email": "",
     "sending": {
         "enabled": True,
