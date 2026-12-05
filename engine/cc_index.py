@@ -1,8 +1,9 @@
 """Matching domains against the Common Crawl URL index without keeping 170 GB on disk.
 
 The index is the columnar (URL-level) table: `url_surtkey`, `url`, `url_host_registered_domain`,
-`fetch_time`, `fetch_status`, `warc_*`. Common Crawl publishes it per crawl; the Hugging Face
-mirror `open-index/ccrawl-urls` carries the same table as 300-odd Spark shards (~162 GB).
+`fetch_time`, `fetch_status`, `warc_*`. Common Crawl publishes it per crawl in its Hugging Face
+bucket, `cc-index/table/cc-main/warc/crawl=<crawl>/subset=warc/part-*.parquet` (300-odd Spark
+shards, ~162 GB); the dataset mirror `open-index/ccrawl-urls` carries the same table.
 
 Each shard covers a **narrow band of `url_surtkey`** (one file spans `com,fagenmiller` to
 `com,festivalkundalini`), so a lookup does not need the whole dataset:
@@ -11,9 +12,9 @@ Each shard covers a **narrow band of `url_surtkey`** (one file spans `com,fagenm
     2. for a batch of domains, work out which band holds `com,example` and read only that shard
     3. stream the three columns that matter and aggregate per domain
 
-A shard is still ~530 MB and 7M rows, so this is a batch operation, not a per-domain API. For a
-handful of domains the CDX endpoint (`index.commoncrawl.org`) is faster; for thousands this is
-what makes the difference between "possible" and "one request per domain".
+A shard is still ~530 MB and 7M rows, so this is a batch operation, not a per-domain API. A
+lookup reads only the one shard and row group that can hold the domain (seconds); the CDX
+endpoint (`index.commoncrawl.org`) is never used because some networks cannot resolve it.
 
 A local copy of the same table (the `M:\\index` folder, say) can be used instead: point
 `cc_index.path` at it and the shards are read from disk.
@@ -113,18 +114,25 @@ def _opener(source="bucket", repo=REPO, local_dir=""):
 
 
 def _source_names(source, repo, crawl):
-    """(shards, cache key) for the chosen source."""
+    """(cache key, resolved crawl) for the chosen source.
+
+    The shard list is deliberately not part of this: listing 300 objects in the bucket on
+    every run costs more than the cached lookup it would then skip, so it is fetched only
+    when the cache misses.
+    """
     if source == "bucket":
-        name = "bucket:%s" % (crawl or (bucket_crawls() or [""])[-1])
-        return bucket_shards(crawl), name
-    return shards(repo, crawl), repo
+        name = crawl or (bucket_crawls() or [""])[-1]
+        return "bucket:v2:%s" % name, name
+    return repo, crawl
 
 
 def _band_of(parquet, rows):
     index = parquet.schema_arrow.get_field_index("url_surtkey")
-    stats = parquet.metadata.row_group(0).column(index).statistics
-    return {"key_low": (stats.min or "")[:200] if stats else "",
-            "key_high": (stats.max or "")[:200] if stats else "",
+    meta = parquet.metadata
+    first = meta.row_group(0).column(index).statistics
+    last = meta.row_group(meta.num_row_groups - 1).column(index).statistics
+    return {"key_low": (first.min or "")[:200] if first else "",
+            "key_high": (last.max or "")[:200] if last else "",
             "rows": rows}
 
 
@@ -136,10 +144,11 @@ def load_bands(repo=REPO, crawl="", refresh=False, limit=0, source="bucket"):
     layout as the local `M:\\index` copy. `source="mirror"` reads `open-index/ccrawl-urls` instead.
     """
     ensure_table()
-    paths, cache_key = _source_names(source, repo, crawl)
+    cache_key, resolved = _source_names(source, repo, crawl)
     cached = db.rows("SELECT * FROM cc_bands WHERE repo=?", (cache_key,))
     if cached and not refresh:
         return cached
+    paths = bucket_shards(resolved) if source == "bucket" else shards(repo, resolved)
     if limit:
         paths = paths[:limit]
     opener = _opener(source, repo)
@@ -186,15 +195,56 @@ def locate(key, bands):
     return hits
 
 
+def _row_groups_for(parquet, keys):
+    """{row group: set(keys)} - only the groups whose url_surtkey range can hold a key."""
+    index = parquet.schema_arrow.get_field_index("url_surtkey")
+    meta = parquet.metadata
+    bounds = []
+    for position in range(meta.num_row_groups):
+        stats = meta.row_group(position).column(index).statistics
+        if stats is None or not stats.min or not stats.max:
+            bounds.append((position, "", ""))
+        else:
+            bounds.append((position, str(stats.min), str(stats.max)))
+    plan = {}
+    for key in keys:
+        for position, low, high in bounds:
+            if not low and not high:
+                plan.setdefault(position, set()).add(key)
+            elif _bound_domain(low) <= key <= _bound_domain(high) \
+                    or low.startswith(key) or high.startswith(key):
+                plan.setdefault(position, set()).add(key)
+    return plan
+
+
+def _is_later(when, previous):
+    if previous is None:
+        return True
+    try:
+        return when > previous
+    except TypeError:
+        return str(when) > str(previous)
+
+
 def match(domains, repo=REPO, crawl="", local_dir="", bands=None, limit_shards=0,
-          source="bucket"):
-    """{domain: pages, last capture, 200s} for the domains that appear in the index."""
+          source="bucket", sample=False, progress=None):
+    """{domain: pages, last capture, 200s} for the domains that appear in the index.
+
+    Only the shard that can hold a domain is opened, and inside it only the row groups whose
+    url_surtkey range covers the domain - seconds per lookup instead of a scan of the whole
+    crawl. `sample=True` also keeps one 200 capture per domain, with its WARC file and byte
+    range, so the caller can read the record itself.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     wanted = {}
     for domain in domains:
         clean = str(domain or "").strip().lower()
         if clean:
             wanted[clean] = surtkey(clean)
-    results = {domain: {"found": False, "pages": 0, "last": None, "ok": 0}
+    results = {domain: {"found": False, "pages": 0, "last": None, "ok": 0, "statuses": {},
+                        "sample": None}
                for domain in wanted}
     if not wanted:
         return results
@@ -223,24 +273,44 @@ def match(domains, repo=REPO, crawl="", local_dir="", bands=None, limit_shards=0
     if limit_shards:
         plan = dict(list(plan.items())[:limit_shards])
 
-    opener = (lambda path: open(path, "rb")) if local_dir else \
-        (lambda path: _fs().open("datasets/%s/%s" % (repo, path), "rb"))
-    for path, names in plan.items():
+    columns = list(FIELDS)
+    if sample:
+        columns += ["url", "warc_filename", "warc_record_offset", "warc_record_length"]
+    opener = _opener(source, repo, local_dir)
+    by_key = {key: domain for domain, key in wanted.items()}
+    for position, (path, names) in enumerate(sorted(plan.items())):
         with opener(path) as handle:
             parquet = _pf(handle)
-            for batch in parquet.iter_batches(batch_size=BATCH, columns=list(FIELDS)):
-                found = batch.column(0).to_pylist()
-                times = batch.column(1).to_pylist()
-                statuses = batch.column(2).to_pylist()
-                for domain, when, status in zip(found, times, statuses):
-                    if domain in names:
-                        entry = results[domain]
-                        entry["found"] = True
-                        entry["pages"] += 1
-                        if status == 200:
-                            entry["ok"] += 1
-                        if when and (entry["last"] is None or when > entry["last"]):
-                            entry["last"] = when
+            groups = _row_groups_for(parquet, [wanted[name] for name in names])
+            for group, keys in sorted(groups.items()):
+                table = parquet.read_row_groups([group], columns=columns)
+                mask = pc.is_in(table.column("url_host_registered_domain"),
+                                value_set=pa.array(sorted(by_key[key] for key in keys)))
+                for row in table.filter(mask).to_pylist():
+                    entry = results.get(row.get("url_host_registered_domain") or "")
+                    if entry is None:
+                        continue
+                    entry["found"] = True
+                    entry["pages"] += 1
+                    status = str(row.get("fetch_status") or "")
+                    if status:
+                        entry["statuses"][status] = entry["statuses"].get(status, 0) + 1
+                    if status == "200":
+                        entry["ok"] += 1
+                    when = row.get("fetch_time")
+                    if when is not None and _is_later(when, entry["last"]):
+                        entry["last"] = when
+                    if sample and status == "200" and row.get("warc_filename"):
+                        previous = entry.get("sample")
+                        if previous is None or _is_later(when, previous.get("fetch_time")):
+                            entry["sample"] = {
+                                "url": row.get("url") or "",
+                                "fetch_time": when,
+                                "warc_filename": row.get("warc_filename") or "",
+                                "offset": int(row.get("warc_record_offset") or 0),
+                                "length": int(row.get("warc_record_length") or 0)}
+        if progress:
+            progress(position + 1, len(plan))
     return results
 
 

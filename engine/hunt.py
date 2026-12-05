@@ -674,15 +674,11 @@ def _run(hunt, offer, card, weights):
         scored_rows = []
         for company in alive:
             scored = radar.score(company, card, weights, now)
-            hard = radar.hard_blockers(scored["blockers"])
-            if hard:
-                _drop(hunt, hard[0].split(" (")[0])
-                continue
             company.update({k: scored[k] for k in ("score", "fit", "pain", "timing", "pay", "why", "tools")})
             company["rank"] = radar.rank(scored)
             scored_rows.append(company)
         scored_rows.sort(key=lambda r: -r["rank"])
-        keep = hunt["params"].get("keep", radar.DEFAULT_KEEP)
+        keep = hunt["params"].get("keep", "all")
         if keep != "all":
             keep = int(keep)
             if len(scored_rows) > keep:
@@ -738,7 +734,7 @@ def start(offer_id, pull_n=None, keep_n=None, full=False, auto_export=False):
             return {"ok": False, "error": "A hunt is already running."}
         RUN.update({"running": True, "phase": "starting", "progress": 0.0, "cancel": False, "error": ""})
     params = {"pull": _limit(pull_n, radar.DEFAULT_PULL, 50, 20000),
-              "keep": _limit(keep_n, radar.DEFAULT_KEEP, 10, 1000),
+              "keep": _limit(keep_n if keep_n not in (None, "") else "all", radar.DEFAULT_KEEP, 10, 1000),
               "full": bool(full), "auto_export": bool(auto_export)}
     view = radar.assistant_view(card)
     params["targeting"] = {"buyer_role": view["buyer_role"], "use_cases": view["use_cases"][:4],

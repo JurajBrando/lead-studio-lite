@@ -13,8 +13,8 @@ instead of paying for the same domain twice. Set `refresh` to redo every domain.
 import json
 import time
 
-from .. import (cc_fetch, cc_warc, crawl, db, dnsniffer, domain_clean, leadbook, live_list,
-                net, osm, verify)
+from .. import (cc_fetch, cc_index, cc_warc, crawl, db, dnsniffer, domain_clean, leadbook,
+                live_list, net, osm, verify)
 from . import cc as cc_job
 from .base import Job
 
@@ -133,10 +133,11 @@ def run_cc(ctx):
         ctx.log("%d local index shards ready" % len(bands))
     else:
         try:
-            index = crawl_id or cc_job.latest_index()
+            bands = cc_index.load_bands(crawl=crawl_id, source=source)
         except Exception as exc:                 # noqa: BLE001
-            return {"ok": False, "error": "Common Crawl index unavailable: %s" % exc}
-        ctx.log("Common Crawl index: %s" % index)
+            return {"ok": False, "error": "The Hugging Face index is not readable: %s" % exc}
+        index = (bands[0].get("crawl") if bands else "") or crawl_id or "huggingface"
+        ctx.log("Hugging Face index: %s (%d shards)" % (index, len(bands)))
 
     for rows, total, sent in _iter_domains(ctx, where, batch=batch):
         ctx.check_cancel()

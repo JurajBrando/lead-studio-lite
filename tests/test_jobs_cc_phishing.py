@@ -112,16 +112,24 @@ class CcRunTests(unittest.TestCase):
         wipe_fixtures()
 
     def ctx(self, **params):
-        values = {"limit": 1, "days": 30, "delay": 0, "include_lead_domains": False}
+        values = {"limit": 1, "days": 30, "include_lead_domains": False, "warc_samples": 0}
         values.update(params)
         return Context(cc.JOBS[0], values)
+
+    def hit(self, pages=2, last="2026-10-15", sample=None):
+        return {"found": True, "pages": pages, "last": last, "ok": pages,
+                "statuses": {"200": pages}, "sample": sample}
+
+    def run_with(self, results, **params):
+        with mock.patch.object(cc.cc_index, "load_bands",
+                               return_value=[{"crawl": CC_INDEX}]), \
+                mock.patch.object(cc.cc_index, "match", return_value=results):
+            return cc.run(self.ctx(**params))
 
     def test_stores_footprint_and_signals_new_hit(self):
         domain = "footprint.lswatch.test"
         add_domain(domain)
-        with mock.patch.object(cc, "latest_index", return_value=CC_INDEX), \
-                mock.patch.object(net, "text", return_value=TWO_RECORDS):
-            summary = cc.run(self.ctx())
+        summary = self.run_with({domain: self.hit()})
 
         self.assertTrue(summary["ok"], summary)
         self.assertEqual(summary["index"], CC_INDEX)
@@ -130,7 +138,7 @@ class CcRunTests(unittest.TestCase):
 
         row = db.one("SELECT * FROM domains WHERE domain=?", (domain,))
         self.assertEqual(row["cc_pages"], 2)
-        self.assertEqual(row["cc_last_crawl"], "20261015093000")
+        self.assertEqual(row["cc_last_crawl"], "2026-10-15")
         self.assertGreater(row["cc_checked_ts"], 0)
 
         signal = db.one("SELECT * FROM signals WHERE kind='cc' AND domain=?", (domain,))
@@ -138,18 +146,16 @@ class CcRunTests(unittest.TestCase):
         self.assertEqual(signal["source"], "commoncrawl")
         payload = json.loads(signal["payload"])
         self.assertEqual(payload["pages"], 2)
-        self.assertEqual(payload["last_crawl"], "20261015093000")
+        self.assertEqual(payload["last_crawl"], "2026-10-15")
         self.assertEqual(payload["statuses"], {"200": 2})
 
     def test_rechecking_the_same_crawl_adds_no_signal(self):
         domain = "footprint.lswatch.test"
         add_domain(domain)
-        with mock.patch.object(cc, "latest_index", return_value=CC_INDEX), \
-                mock.patch.object(net, "text", return_value=TWO_RECORDS):
-            first = cc.run(self.ctx())
-            self.assertEqual(first["hits"], 1)
-            db.execute("UPDATE domains SET cc_checked_ts=0 WHERE domain=?", (domain,))
-            second = cc.run(self.ctx())
+        first = self.run_with({domain: self.hit()})
+        self.assertEqual(first["hits"], 1)
+        db.execute("UPDATE domains SET cc_checked_ts=0 WHERE domain=?", (domain,))
+        second = self.run_with({domain: self.hit()})
 
         self.assertTrue(second["ok"], second)
         self.assertEqual(second["checked"], 1)
@@ -160,13 +166,8 @@ class CcRunTests(unittest.TestCase):
     def test_no_captures_still_marks_the_domain_checked(self):
         domain = "empty.lswatch.test"
         add_domain(domain)
-
-        def fake_text(url, **kw):
-            raise net.NetError("HTTP 404 from index.commoncrawl.org", status=404, url=url)
-
-        with mock.patch.object(cc, "latest_index", return_value=CC_INDEX), \
-                mock.patch.object(net, "text", side_effect=fake_text):
-            summary = cc.run(self.ctx())
+        summary = self.run_with({domain: {"found": False, "pages": 0, "last": None,
+                                          "ok": 0, "statuses": {}, "sample": None}})
 
         self.assertTrue(summary["ok"], summary)
         self.assertEqual(summary["checked"], 1)
@@ -178,34 +179,34 @@ class CcRunTests(unittest.TestCase):
         self.assertEqual(db.scalar("SELECT COUNT(*) FROM signals WHERE kind='cc' AND domain=?",
                                    (domain,)), 0)
 
-    def test_one_bad_domain_does_not_kill_the_run(self):
-        good, bad = "good.lswatch.test", "bad.lswatch.test"
-        add_domain(good, 61)
-        add_domain(bad, 60)
-        ctx = self.ctx(limit=2)
-
-        def fake_text(url, **kw):
-            if bad in url:
-                raise net.NetError("HTTP 503 from index.commoncrawl.org", status=503, url=url)
-            return TWO_RECORDS
-
-        with mock.patch.object(cc, "latest_index", return_value=CC_INDEX), \
-                mock.patch.object(net, "text", side_effect=fake_text):
-            summary = cc.run(ctx)
+    def test_a_warc_sample_is_read_from_the_bucket(self):
+        domain = "warc.lswatch.test"
+        add_domain(domain)
+        sample = {"url": "https://warc.lswatch.test/", "warc_filename": "crawl-data/x.warc.gz",
+                  "offset": 10, "length": 20, "fetch_time": "2026-10-15"}
+        record = {"ok": True, "status": 200, "url": "https://warc.lswatch.test/"}
+        with mock.patch.object(cc.cc_index, "load_bands",
+                               return_value=[{"crawl": CC_INDEX}]), \
+                mock.patch.object(cc.cc_index, "match",
+                                  return_value={domain: self.hit(sample=sample)}), \
+                mock.patch.object(cc.cc_fetch, "fetch_range", return_value=b"WARC/1.0") as fetch, \
+                mock.patch.object(cc.cc_warc, "parse_record", return_value=record):
+            summary = cc.run(self.ctx(warc_samples=1))
 
         self.assertTrue(summary["ok"], summary)
-        self.assertEqual(summary["checked"], 1)
-        self.assertEqual(summary["hits"], 1)
-        self.assertGreaterEqual(summary["warnings"], 1)
-        self.assertIsNotNone(db.one("SELECT domain FROM domains WHERE domain=?", (good,)))
-        self.assertEqual(db.scalar("SELECT cc_checked_ts FROM domains WHERE domain=?", (bad,)), 0)
+        self.assertEqual(summary["warc_checked"], 1)
+        self.assertEqual(summary["warc_ok"], 1)
+        self.assertEqual(fetch.call_args[0][0], "crawl-data/x.warc.gz")
+        signal = db.one("SELECT payload FROM signals WHERE kind='cc' AND domain=?", (domain,))
+        self.assertEqual(json.loads(signal["payload"])["warc"]["status"], 200)
 
     def test_index_failure_returns_error_summary(self):
-        with mock.patch.object(cc, "latest_index",
-                               side_effect=net.NetError("index down")):
+        add_domain("indexdown.lswatch.test")
+        with mock.patch.object(cc.cc_index, "load_bands",
+                               side_effect=RuntimeError("index down")):
             summary = cc.run(self.ctx())
         self.assertFalse(summary["ok"])
-        self.assertEqual(summary["error"], "index down")
+        self.assertIn("index down", summary["error"])
 
     def test_lead_only_domains_are_picked_up(self):
         domain = "leadside.lswatch.test"
@@ -350,8 +351,9 @@ class JobMetaTests(unittest.TestCase):
         self.assertEqual(job.name, "Common Crawl: domain footprint")
         self.assertEqual(job.group, "Domains")
         self.assertEqual(job.schedule, "daily 03:00")
-        self.assertEqual(job.params, {"limit": 60, "days": 30, "delay": 0.4,
-                                      "include_lead_domains": True})
+        self.assertEqual(job.params, {"limit": 60, "days": 30,
+                                      "include_lead_domains": True,
+                                      "crawl": "", "warc_samples": 5})
         self.assertTrue(job.description)
         self.assertTrue(callable(job.run))
 

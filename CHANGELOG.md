@@ -1,7 +1,175 @@
 ## [Unreleased]
 
+### Added
+
+- **One sending rule, one quota ledger, and sender health you can see** (`engine/deliver.py`,
+  `engine/pipeline.py`, `engine/army.py`, `engine/server.py`, `ui/app.js`). Every sender now asks
+  `deliver` before writing a row: 5 a day while a mailbox warms up, 7 in its second week, then
+  the mailbox's own 5-10 limit. Verification holds, a domain-level bounce breaker and a mailbox
+  rest all use the same record, and the sequence sender and the Army share the count instead of
+  each keeping a private one. The breaker is proportional (watch at 3%, throttle at 5%, hold at
+  25% after enough sends), so one early bounce does not stop a mailbox; a throttled domain is
+  cut to `throttle_cap` (2) a day. Rested mailboxes come back on their own once the window is
+  clean, and Mailboxes has a **Sender health** card with Recheck and Bring rested back. The
+  dashboard shows the same strip.
+- **Reply Desk: every reply classified, answered in-thread, and sent only when you approve**
+  (`engine/replydesk.py`, `engine/server.py`, `ui/app.js`, `engine/jobs/desks.py`). The Inbox has
+  a third sub-tab, **Reply desk**: intent, sentiment, objection and whether the lead asked for a
+  video or a meeting, then an editable draft that answers the actual message in the same thread
+  and keeps the link only when the lead asked for it. Auto-replies, out-of-office and "thank you
+  for your message" in six languages are filtered out. Save, Send and Drop are one click; the
+  daily sweep and the 10-minute director tick keep the queue current. Drafts are never sent
+  without approval by default.
+- **The Director: named desks with their own tools, prompts, budget and schedule**
+  (`engine/director.py`, `engine/jobs/desks.py`, `engine/operator.py`, `engine/server.py`,
+  `ui/app.js`). Seven roles - Outbound Master, Pipeline Desk, Cold Email QA, Reply Desk,
+  Optimizer, Deliverability and Daily Report - run through the operator with an allow-list, a
+  step and time budget, and a persisted `director_runs` record. The digest is computed from the
+  real numbers, the optimizer compares sequences on a Wilson lower bound and only recommends,
+  and the scheduler runs replies every 10 minutes, deliverability every 6 hours, the digest
+  daily and the optimizer weekly. Agents now opens with a **Desks** panel: role chips, Run,
+  Digest and Optimize.
+- **A writer chain, AI accounting, and lessons that actually change the copy**
+  (`engine/aicopy.py`, `engine/learning.py`, `engine/army.py`). The Army no longer dies when one
+  provider runs out: it walks the configured writer, the operator's provider, the default and
+  any other keyed provider, records every call in `ai_usage` and stops at a daily call budget.
+  Learned rules that forbid a phrase are enforced on compose and on a rewritten draft, so a
+  draft that breaks one becomes `needs_evidence` with the reason instead of going out. Report
+  and video offers may keep their one first-email link (`army.first_email_link`); every other
+  first email is stripped of links.
+- **The Army finds its territory again after the database was rebuilt** (`engine/army_source.py`,
+  `engine/army.py`). The per-offer DuckDB cursor could sit past the last row of a rebuilt
+  `icp_exports.duckdb`, so every soldier reported "nothing left in its territory" while millions
+  of rows were still there. `refill` now detects a stale cursor, wraps to the start, and keeps a
+  correct cursor; `next_target` falls back to the approved Radar pool when the source has no
+  usable rows. An agent on a switched-off mailbox now says so instead of "out of energy".
+
+- **The Browser tab is a real page you work in, with the operator underneath**
+  (`ui/app.js`, `ui/styles.css`, `engine/webbrowse.py`, `engine/server.py`). The live page now takes
+  about 60% of the window and up to 68% of its height, and the right rail steps aside while the tab
+  is open so the page has the room; the A.I. Operator card sits directly under it, so one box takes
+  the task and one picture shows the page. The picture is the page: click anywhere on it and the
+  click goes to the site at that exact spot (the browser viewport is 1440x1000 and the click is
+  scaled from the picture), then just type - keys, Enter, Tab, Backspace, arrows and Escape go to
+  the page, in small batches, and the picture refreshes after typing or a submit. The element list
+  beside it now shows each field's real label on its own line instead of a clipped 'text ...'. The
+  duplicate per-page prompt box is gone, since the operator box is right below.
+- **Website logins the operator can use by itself, stored encrypted** (`engine/vault.py`,
+  `engine/webbrowse.py`, `engine/server.py`, `engine/operator.py`, `ui/app.js`). Settings has a
+  **Website logins** card: site, login page URL, username, password and a note, with Test login,
+  Edit and Remove on every row and the result of the last sign-in. Passwords are encrypted with
+  Windows DPAPI, so `data/logins.json` can only be read back by this Windows account on this
+  computer; the page never receives a password, and revealing one entry is written to
+  `operator_actions`. The operator gets three tools - `logins`, `login` and `save_login`: it opens
+  the login page, finds the email and password fields (or uses selectors you give it), submits,
+  and reports whether it got in, was rejected, or the site asked for a verification code. The
+  browser now runs from a persistent profile in `data/browser-profile`, so a signed-in session
+  survives between runs and a later read of the same site is already logged in.
+- **The A.I. Operator can browse real websites, and Overview has a Browser tab**
+  (`engine/webbrowse.py`, `engine/server.py`, `engine/operator.py`, `ui/app.js`, `ui/styles.css`).
+  One headless Chrome lives in a worker thread and is driven through Playwright: `open`, `read`,
+  `click`, `type` (optionally submitting the form), `press`, `select`, `back`, `reload`, `scroll`,
+  `links`, `js` and `close`. A page read returns the URL, the title, the visible text and every
+  clickable element with an index, so the operator can click by number or by the text it sees.
+  The operator gets one new tool, `browser`, with those actions, so it can open a company site,
+  read what it runs, fill a contact form and submit it, or walk a directory to find an address.
+  Its page reads are trimmed (no screenshot, 3,500 characters of text, 45 elements) so a big
+  page cannot flood the model's context. Overview now has **Today** and **Browser** sub-tabs:
+  Browser shows the live page as a picture, the element list with a Click or Type button on each,
+  Back, Reload, Close, a **Go** bar, an **Open in my browser** button, and a box that hands a task
+  straight to the operator ('fill the contact form and submit it'). Every navigation, click and
+  form submission is logged in `operator_actions`.
+- **The Inbox has a Sent tab, and every reply opens as a full conversation**
+  (`engine/server.py`, `engine/mail.py`, `engine/db.py`, `ui/app.js`, `ui/styles.css`). The
+  Inbox now has two sub-tabs: **Replies** (unchanged) and **Sent**. Sent lists every email any
+  mailbox sent - recipient, subject, status, mailbox, opens and clicks - newest first, with the
+  same all-mailboxes selector and a per-mailbox count. Every reply and every sent email has an
+  **Open** button that shows the conversation from the start: each email we sent with its full
+  body, then each reply that came back, oldest first, with dates and the mailbox, so it is
+  clear what the answer is replying to. The sync stores only a 400-character preview of a
+  reply, so the first time a thread is opened the message is read from IMAP by Message-ID and
+  cached in the new `reply_bodies` table; opening a reply also marks it read. A mailbox with no
+  IMAP shows the stored preview and says so.
+- **The A.I. Operator can use every API key and MCP connection the app has**
+  (`engine/optools.py`, `engine/operator.py`, `ui/app.js`). `services` lists what is
+  connected - Hunter, Serper, Treg, the NVIDIA and AI endpoints, every LLM provider and every
+  MCP server - with key values hidden. `mcp_tools`, `mcp_call`, `mcp_pull` and `mcp_items`
+  reach any tool on any connected MCP server (DNSniffer's 12 domain tools, Manyreach's read
+  and create operations) and download what a server declares. `web_search` uses Serper,
+  `find_emails` uses Hunter and can save the addresses as leads, `ask_llm` asks any configured
+  provider, and `api` calls a service with its own stored key - only on that service's own
+  host, so a key can never be sent somewhere else. `save_leads` writes rows in through the
+  app's own save path, skips suppressed addresses and reports created and updated counts.
+  All of it is logged in `operator_actions`. Subagents stay read-only and cannot reach these.
+- **The A.I. Operator can now use this computer, not only the workspace** (`engine/devtools.py`,
+  `engine/operator.py`, `engine/db.py`, `ui/app.js`). Ten new tools: `fs_list`, `fs_read`,
+  `fs_write` (write or append), `fs_mkdir`, `fs_move`, `fs_delete`, `fs_search`, `shell`,
+  `python` and `actions`. Relative paths start in the app folder; absolute paths work too, so
+  it can open another project, read and edit a script, run a build or a test and read the
+  output, then say which paths it touched. Deleting needs `confirm: true` and the person's yes
+  in the chat. Drive roots, Windows, Program Files and the user-profile root are refused for
+  writes, and a short list of catastrophic commands never runs. Every call is logged in the new
+  `operator_actions` table, which `actions` reads back as the trail of what was done. Subagents
+  stay read-only and cannot reach these tools. The Overview card text says so.
+- **Subagents and reply learning for the A.I. Operator** (`engine/operator.py`,
+  `engine/learning.py`, `engine/army.py`, `engine/db.py`, `engine/server.py`, `ui/app.js`).
+  The operator can hand a research or analysis job to a background subagent (`delegate`), then
+  list, read or stop it (`agents`, `agent_read`, `agent_stop`). Up to three run at once, they
+  can only read the workspace, and they never touch sending, deleting or settings. The Overview
+  card shows them under the chat and every finished result opens with a click.
+  `learn` reads the replies that arrived since the last scan, turns them into short lessons
+  (copy rules from the model, address-quality rules from the real send and bounce numbers) and
+  stores them in `operator_lessons`; the lessons go into the operator's prompt and into every
+  army email prompt, so the next draft is written with what the inbox taught. The worker also
+  learns on its own every six hours when new replies exist. The `stats` tool now returns a
+  compact summary instead of all 876 mailboxes.
+- **Daily goals on the dashboard: long-term memory for the A.I. Operator** (`engine/operator.py`,
+  `engine/db.py`, `engine/server.py`, `ui/app.js`). A new card sits beside Get set up on the
+  Overview tab. One goal per line is saved to `operator_objectives`; each goal keeps its status,
+  the operator's last progress note and how many tools it ran. Run/Continue works the goal in a
+  loop (up to six operator turns, stoppable) and records progress after every turn, so it picks
+  up where it stopped. Open goals are also included in the operator's system prompt, so the
+  chat knows them. Goals can be marked done, reopened or removed.
+
 ### Changed
 
+- **The Common Crawl job no longer calls `index.commoncrawl.org`** (`engine/jobs/cc.py`,
+  `engine/cc_index.py`). That host does not resolve on some networks (`getaddrinfo failed`).
+  The job now reads the columnar URL index from Common Crawl's Hugging Face bucket
+  (`cc-index/table/cc-main/warc/crawl=<crawl>/subset=warc/part-*.parquet`), then fetches up to
+  `warc_samples` (default 5) WARC records from the same bucket to confirm the captures. The
+  shard band cache was fixed (bounds now come from the first and last row group, not group 0
+  twice) and rebuilt under a new `bucket:v2:<crawl>` key, so domains outside the old
+  blogspot-like ranges match again. The per-domain Enrich check and the domain-bulk job use the
+  same bucket path. Domain selection no longer scans every distinct lead domain (87M leads,
+  24M domains, ~2.5 minutes plus one lookup per domain): it asks the index for only the few
+  lead domains still missing from the batch, and the job can be cancelled during that step.
+- **Cold emails now follow one plain three-paragraph flow** (`engine/army.py`). After the
+  greeting, each draft makes one observation about the lead's business, then one paragraph
+  that names the sender as an affiliate and explains the product plus one possible saving,
+  then one yes/no question offering a single concrete next step (a few ideas, a one-page
+  summary, the pricing, or a short write-up). Openers rotate among "I came across",
+  "I read that", "I had a look at", "... caught my eye" and an industry-aware variant, and
+  subjects are 2-4 lowercase words. The AI prompt follows the same structure. Scraped
+  tech-detection text ("runs Meta pixel", "their site mentions ...") no longer reaches the
+  email, company names are recovered from the site title or description when a lead only
+  stored a domain, and broken accents are repaired.
+- **Offer copy rebuilt from each vendor's own live site** (offers in `data/leadstudio.db`,
+  `engine/army.py`). All nine offers now carry only claims taken from the vendor's pages:
+  micro1 pays $100K-$3M+ per package, anonymised, within 30 days of acceptance; Red Points
+  covers 1,400+ brands, 5,000+ marketplaces and ads in 240+ countries with unlimited 24/7
+  enforcement; HYROS has tracked $5B+ across 5,000+ brands and reports a usual 15-20% ROI
+  lift and 10-15% lower CPA; HighLevel Unlimited is $297/mo and Pro $497/mo with SaaS mode;
+  Dermis is the 6-in-1 clinic-branded app (push offers, memberships, patient financing,
+  birthday offers, rewards, cash balance); Ataraxis is $11/hr or $1,950/mo full-time;
+  QuoteIQ Pro is $199.99/mo for 4 users and Max $699.99/mo for 20. Invented stats and the
+  old Dermis "AI chat" claim are gone, and the QuoteIQ Pro price is corrected from $150.
+  All pending drafts were regenerated; each opens on a real fact from the lead's own site.
+- **A writer outage no longer fails a draft** (`engine/army.py`). If Codex hits its usage
+  limit, `compose()` now falls back to the template instead of raising; the template opens
+  on a clause from the lead's site description and ignores internal Radar signals such as
+  "runs an ad pixel", which previously leaked into the greeting line. Greetings also stop
+  using a company name as a first name.
 - **Every email ends with a signature and an unsubscribe line** (`engine/army.py`, `engine/pipeline.py`,
   `ui/app.js`). Settings > Your details has a **Signature** field (per-mailbox signatures still win);
   left blank, the signature falls back to the sender's name and the sending address.
@@ -38,6 +206,15 @@
   panel. Backend: `army_source_contacts.soldier_id` keeps a lead with its agent,
   `/api/army/rebalance` assigns one offer's unassigned leads evenly, and
   `engine/find_flow.py` assigns scanned leads to the least-loaded agent for the offer.
+
+### Fixed
+
+- **The A.I. Operator said Treg had no endpoint, and it was right about what it could see**
+  (`engine/operator.py`). The `routes` answer is 4,228 characters but tool results were cut at
+  3,200, so the model never saw `/api/treg/*` and answered from the truncated half. `routes`
+  now takes `{"match": "treg"}` and returns only that area, the result cap is 6,000, a tool
+  name that is an endpoint path (`treg/search`) runs that endpoint directly, and Treg has named
+  tools: `treg_search`, `treg_verify`, `treg_maps` and `treg_status`.
 
 ### Added
 

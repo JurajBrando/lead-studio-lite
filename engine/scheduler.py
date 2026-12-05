@@ -75,7 +75,7 @@ def sync_registry():
         if not row:
             db.insert("jobs", {"key": job.key, "name": job.name, "grp": job.group,
                                "description": job.description, "schedule": job.schedule,
-                               "enabled": 1, "params": defaults,
+                               "enabled": int(getattr(job, "enabled_by_default", True)), "params": defaults,
                                "next_run_ts": next_run_ts(job.schedule)})
             continue
         schedule = row.get("schedule") or job.schedule
@@ -92,7 +92,7 @@ def sync_registry():
                     int(row.get("next_run_ts") or 0) or next_run_ts(schedule), job.key))
 
 
-GROUP_ORDER = ("Domains", "Signals", "Data", "AI")
+GROUP_ORDER = ("Domains", "Signals", "Data", "Mailboxes", "AI")
 
 # The chain inside a group: a domain arrives, its mail server is checked, Common Crawl says
 # whether the site is real, then the contact finder looks for an address. The clock times are

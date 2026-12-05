@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import config, db, mail
+from . import config, db, deliver, mail
 
 MAX_PER_TICK = 1          # the worker sends at most one email per tick
 MAX_SEND_ATTEMPTS = 3     # then the enrollment is paused instead of hammering the server
@@ -65,10 +65,58 @@ def mailbox_candidates():
     if not boxes:
         return []
     def room(box):
-        return int(box.get("daily_limit") or 30) - sent_today(box["id"])
+        return daily_cap(box) - sent_today(box["id"])
     with_room = [box for box in boxes if room(box) > 0]
     pool = with_room or boxes
     return sorted(pool, key=lambda box: (int(box.get("last_send_ts") or 0), box["id"]))
+
+
+def outreach_hold(box, address, lead=None):
+    """Every reason a send must not leave, in one place.
+
+    The order matters: the mailbox (off, resting, over its quota, on a held domain), then
+    the address itself (suppression, a real MX, role and catch-all policy), then the
+    optional live check through Treg when Settings asks for it.
+    """
+    cfg = settings().get("deliverability", {})
+    domain = (box.get("from_email") or "").lower().rsplit("@", 1)[-1]
+    if domain in cfg.get("held_sender_domains", []):
+        return "Sender domain on deliverability hold: " + domain
+    reason = deliver.hold_reason(box)
+    if reason:
+        return reason
+    ok, why = deliver.can_send(box)
+    if not ok:
+        return why
+    verdict = deliver.gate(address, lead, box)
+    if not verdict["ok"]:
+        return "Address check: " + verdict["reason"]
+    if cfg.get("require_live_verification"):
+        from . import treg
+        try:
+            live = treg.verify_email(address)
+        except (ValueError, OSError) as exc:
+            return "Verification unavailable: " + str(exc)
+        if not (live.get("ok") and live.get("valid") is True
+                and str(live.get("status")).lower() == "valid"):
+            return "Mailbox verification hold: " + str(live.get("status") or live.get("error") or "unknown")
+    return ""
+
+
+def bounce_diagnostic(report):
+    """Only explicit permanent recipient failures justify global suppression."""
+    report = re.sub(r"\r?\n[ \t]+", " ", report or "")
+    lines = re.findall(r"(?im)^(?:Diagnostic-Code|Status):[^\r\n]+", report)
+    detail = " | ".join(lines)[:1000]
+    hard = bool(re.search(r"(?i)user unknown|no such user|invalid recipient|recipientnotfound|"
+                          r"recipient not found|account that you tried to reach does not exist|"
+                          r"no valid MX record|status: 5\.1\.1\b", detail))
+    return hard, detail or "Delivery report requires review"
+
+
+def daily_cap(box):
+    """The one sending rule, from deliver: 5 to 10 a day per inbox, ramped in."""
+    return deliver.cap(box)
 
 
 def sent_today(box_id):
@@ -210,7 +258,10 @@ def due_enrollments(limit=20):
     return db.rows(
         "SELECT e.*, l.email, l.status AS lead_status FROM enrollments e "
         "JOIN leads l ON l.id=e.lead_id "
+        "LEFT JOIN offer_campaigns oc ON oc.sequence_id=e.sequence_id "
+        "LEFT JOIN jobs j ON j.key=oc.job_key "
         "WHERE e.status='running' AND e.next_run_ts<=? AND l.email<>'' "
+        "AND (oc.sequence_id IS NULL OR j.enabled=1) "
         "ORDER BY e.next_run_ts LIMIT ?",
         (int(time.time()), limit))
 
@@ -258,7 +309,42 @@ def send_for_enrollment(en, box=None):
         db.update("enrollments", en["id"], {"status": "paused", "last_error": "no mailbox"})
         return {"ok": False, "error": "No sending mailbox is configured."}
 
+    # A full or resting mailbox is a wait, not a failure: the enrollment keeps its place and
+    # comes back when the box does. Only a real block (suppression, bad address, held domain)
+    # pauses it and asks a person to look.
+    if deliver.quota(box)["left"] <= 0:
+        db.update("enrollments", en["id"], {"next_run_ts": db.now() + 1800})
+        return {"ok": False, "error": "Mailbox reached its daily limit."}
+    if not int(box.get("active") or 0) or int(box.get("paused_until") or 0) > db.now():
+        db.update("enrollments", en["id"], {"next_run_ts": db.now() + 21600})
+        return {"ok": False, "error": "Mailbox is resting."}
+    hold = outreach_hold(box, lead["email"], lead)
+    if hold:
+        db.update("enrollments", en["id"], {"status": "paused", "last_error": hold})
+        return {"ok": False, "error": hold}
+
     fields = mail.lead_fields(lead)
+    campaign = db.one("SELECT oc.*,j.enabled,f.opening FROM offer_campaigns oc "
+                      "LEFT JOIN jobs j ON j.key=oc.job_key "
+                      "LEFT JOIN offer_campaign_facts f ON f.enrollment_id=? "
+                      "WHERE oc.sequence_id=?", (en["id"], seq["id"]))
+    if campaign:
+        from . import army
+        if not campaign["enabled"]:
+            return {"ok": False, "error": "Campaign is staged."}
+        if (not campaign["opening"] or not box.get("active") or
+                (lead.get("status") or "new") != "new" or
+                army.suppressed(lead["email"], lead["domain"], lead["company"])):
+            db.update("enrollments", en["id"], {"status": "paused", "last_error": "Contact or sender unavailable"})
+            return {"ok": False, "error": "Contact or sender unavailable"}
+        used = db.scalar("SELECT count(*) FROM sends s JOIN enrollments e ON e.id=s.enrollment_id "
+                         "WHERE e.sequence_id=? AND s.sent_ts>=? AND s.status IN ('sending','sent','unknown')",
+                         (seq["id"], army._day_start()))
+        if used >= campaign["daily_target"]:
+            db.update("enrollments", en["id"], {"next_run_ts": db.now()+3600})
+            return {"ok": False, "error": "Campaign daily target reached"}
+        fields["campaign_fact"] = campaign["opening"]
+
     # Sender-side merge fields come from Settings, never from the lead row.
     fields["sender_name"] = (s.get("sender_name") or box.get("from_name") or "").strip()
     fields["sender_email"] = (box.get("from_email") or "").strip()
@@ -402,7 +488,7 @@ def _tick(force=False):
     # Skip a mailbox that is at its cap instead of stalling the queue for an hour - the next
     # one gets the send.
     box = next((one for one in candidates
-                if sent_today(one["id"]) < int(one.get("daily_limit") or 30)), None)
+                if sent_today(one["id"]) < daily_cap(one)), None)
     if not box:
         db.update("enrollments", en["id"], {"next_run_ts": int(time.time()) + 3600})
         return {"ok": True, "action": "idle",
@@ -476,11 +562,20 @@ def sync_inbox(box_id=0, days=14):
                     db.update("replies", reply_id, {"snippet": snippet})
             if is_bounce:
                 counters["bounces"] += 1
-                if lead:
+                report = m.get("bounce_report")
+                if report is None:
+                    report = mail.fetch_bounce_text(box, m.get("message_id"))
+                hard, detail = bounce_diagnostic(report)
+                db.update("replies", reply_id, {"snippet": detail})
+                if lead and not hard:
+                    db.execute("UPDATE enrollments SET status='paused', last_error=? WHERE lead_id=? AND status='running'",
+                               (detail, lead["id"]))
+                if lead and hard:
                     db.update("leads", lead["id"], {"status": "bounced", "updated_ts": ts})
                     db.add_suppression(lead["email"], "bounce")
                     db.execute("UPDATE enrollments SET status='bounced', finished_ts=? "
                                "WHERE lead_id=? AND status='running'", (ts, lead["id"]))
+                    deliver.check_mailbox(box["id"])
             else:
                 counters["replies"] += 1
                 db.update("leads", lead["id"], {"status": "replied", "replied_ts": ts, "updated_ts": ts})
@@ -510,6 +605,7 @@ def _bounced_lead(box, m):
         _BOUNCES_CHECKED.clear()
     _BOUNCES_CHECKED.add(key)
     text = mail.fetch_bounce_text(box, key) or ""
+    m["bounce_report"] = text
     for mid in re.findall(r"<[^<>\s]+@[^<>\s]+>", text)[:40]:
         send = db.one("SELECT lead_id FROM sends WHERE message_id=?", (mid,))
         if send:

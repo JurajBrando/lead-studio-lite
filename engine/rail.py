@@ -13,6 +13,7 @@ from . import daily, db, hunt, pipeline, progress, scheduler, tasks
 
 _CACHE = {"ts": 0.0, "data": None}
 _LOCK = threading.Lock()
+_BUILDING = threading.Event()
 TTL = 8
 
 
@@ -148,13 +149,38 @@ def build():
     }
 
 
+def _live(data):
+    out = dict(data)
+    out["running"] = _running()                      # running work is always live
+    return out
+
+
+def _rebuild():
+    try:
+        data = build()
+        with _LOCK:
+            _CACHE.update({"ts": time.time(), "data": data})
+    except Exception:                                # noqa: BLE001 - keep the last good rail
+        pass
+    finally:
+        _BUILDING.clear()
+
+
 def get():
     with _LOCK:
-        if _CACHE["data"] and time.time() - _CACHE["ts"] < TTL:
-            data = dict(_CACHE["data"])
-            data["running"] = _running()              # running work is always live
-            return data
-    data = build()
+        data = _CACHE["data"]
+        fresh = data is not None and time.time() - _CACHE["ts"] < TTL
+        start = data is not None and not fresh and not _BUILDING.is_set()
+        if start:
+            _BUILDING.set()
+    if fresh:
+        return _live(data)
+    if start:                                        # one rebuild, the old numbers meanwhile
+        threading.Thread(target=_rebuild, daemon=True).start()
+        return _live(data)
+    if data is not None:
+        return _live(data)                           # a rebuild is already running
+    data = build()                                   # nothing yet: the first answer is worth waiting for
     with _LOCK:
         _CACHE.update({"ts": time.time(), "data": data})
     return data

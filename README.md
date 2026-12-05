@@ -195,7 +195,7 @@ by a job.
 | Bankruptcy & insolvency watch | daily 07:00 | SEC EDGAR 8-K Item 1.03 (UK Gazette / omni as options) |
 | Google Ads Transparency | weekly Mon 07:30 | HuggingFace `najeh-halawani/google-ads-transparency` |
 | Hiring signals | daily 06:45 | HuggingFace `cleanfeeds/tech-jobs-daily` |
-| Common Crawl footprint | daily 03:00 | index.commoncrawl.org |
+| Common Crawl footprint | daily 03:00 | HuggingFace `commoncrawl/commoncrawl` bucket (index + WARC) |
 | Common Crawl host index | weekly Sun 04:30 | HuggingFace `commoncrawl/host-index-testing-v2` |
 | Phishing / fraud watch | daily 05:30 | Phishing.Database |
 | Merge files into leads | daily 02:00 | your `data/imports/` folder |

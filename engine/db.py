@@ -3,6 +3,7 @@
 One file (data/leadstudio.db). Every timestamp is an integer unix time in UTC
 seconds, so date maths never touches timezone strings.
 """
+import json
 import os
 import sqlite3
 import threading
@@ -137,6 +138,17 @@ CREATE TABLE IF NOT EXISTS enrollments (
 );
 CREATE INDEX IF NOT EXISTS idx_enroll_due ON enrollments(status, next_run_ts);
 
+CREATE TABLE IF NOT EXISTS offer_campaigns (
+    sequence_id INTEGER PRIMARY KEY REFERENCES sequences(id) ON DELETE CASCADE,
+    job_key TEXT NOT NULL UNIQUE,
+    daily_target INTEGER NOT NULL DEFAULT 100
+);
+CREATE TABLE IF NOT EXISTS offer_campaign_facts (
+    enrollment_id INTEGER PRIMARY KEY REFERENCES enrollments(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL UNIQUE,
+    opening TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sends (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     enrollment_id INTEGER DEFAULT 0,
@@ -177,6 +189,12 @@ CREATE TABLE IF NOT EXISTS replies (
     received_ts INTEGER DEFAULT 0,
     is_bounce   INTEGER DEFAULT 0,
     seen        INTEGER DEFAULT 0
+);
+-- The full text of a reply, fetched from IMAP the first time someone opens the thread.
+CREATE TABLE IF NOT EXISTS reply_bodies (
+    reply_id   INTEGER PRIMARY KEY,
+    body       TEXT DEFAULT '',
+    fetched_ts INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS suppressions (
@@ -454,6 +472,133 @@ CREATE TABLE IF NOT EXISTS army_suppress (
     ts     INTEGER DEFAULT 0,
     PRIMARY KEY (kind, value)
 );
+CREATE TABLE IF NOT EXISTS operator_objectives (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    objective   TEXT NOT NULL,
+    status      TEXT DEFAULT 'open',
+    note        TEXT DEFAULT '',
+    steps       INTEGER DEFAULT 0,
+    runs        INTEGER DEFAULT 0,
+    created_ts  INTEGER DEFAULT 0,
+    updated_ts  INTEGER DEFAULT 0,
+    last_ts     INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_operator_objectives_status ON operator_objectives(status);
+CREATE TABLE IF NOT EXISTS operator_agents (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task       TEXT NOT NULL,
+    status     TEXT DEFAULT 'queued',
+    result     TEXT DEFAULT '',
+    steps      INTEGER DEFAULT 0,
+    created_ts INTEGER DEFAULT 0,
+    updated_ts INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_operator_agents_status ON operator_agents(status);
+CREATE TABLE IF NOT EXISTS operator_lessons (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    scope      TEXT DEFAULT '',
+    lesson     TEXT NOT NULL,
+    evidence   TEXT DEFAULT '',
+    weight     INTEGER DEFAULT 1,
+    created_ts INTEGER DEFAULT 0,
+    updated_ts INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS operator_learn_state (
+    k TEXT PRIMARY KEY,
+    v TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS operator_actions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT DEFAULT '',
+    detail     TEXT DEFAULT '',
+    result     TEXT DEFAULT '',
+    created_ts INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_operator_actions_ts ON operator_actions(created_ts);
+"""
+
+# Deliverability, the reply desk and the director. These are the parts that close the loop:
+# what an address really is, what a sending domain's reputation is, what a reply asked for,
+# and what each background role did and spent.
+DESK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS email_checks (
+    address    TEXT PRIMARY KEY COLLATE NOCASE,
+    status     TEXT DEFAULT '',
+    detail     TEXT DEFAULT '',
+    mx         TEXT DEFAULT '',
+    source     TEXT DEFAULT 'local',
+    checked_ts INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sender_health (
+    domain     TEXT PRIMARY KEY COLLATE NOCASE,
+    sends      INTEGER DEFAULT 0,
+    bounces    INTEGER DEFAULT 0,
+    rate       REAL DEFAULT 0,
+    state      TEXT DEFAULT 'ok',
+    hold_until INTEGER DEFAULT 0,
+    note       TEXT DEFAULT '',
+    updated_ts INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          INTEGER DEFAULT 0,
+    provider_id INTEGER DEFAULT 0,
+    feature     TEXT DEFAULT '',
+    model       TEXT DEFAULT '',
+    chars_in    INTEGER DEFAULT 0,
+    chars_out   INTEGER DEFAULT 0,
+    ok          INTEGER DEFAULT 0,
+    error       TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_ts ON ai_usage(ts);
+
+CREATE TABLE IF NOT EXISTS reply_drafts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    reply_id   INTEGER NOT NULL,
+    lead_id    INTEGER DEFAULT 0,
+    mailbox_id INTEGER DEFAULT 0,
+    offer_id   INTEGER DEFAULT 0,
+    subject    TEXT DEFAULT '',
+    body       TEXT DEFAULT '',
+    writer     TEXT DEFAULT '',
+    status     TEXT DEFAULT 'pending',
+    error      TEXT DEFAULT '',
+    message_id TEXT DEFAULT '',
+    created_ts INTEGER DEFAULT 0,
+    sent_ts    INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reply_drafts_status ON reply_drafts(status, created_ts);
+CREATE INDEX IF NOT EXISTS idx_reply_drafts_reply ON reply_drafts(reply_id);
+
+CREATE TABLE IF NOT EXISTS director_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    role         TEXT DEFAULT 'master',
+    objective_id INTEGER DEFAULT 0,
+    trigger      TEXT DEFAULT 'manual',
+    status       TEXT DEFAULT 'running',
+    steps        INTEGER DEFAULT 0,
+    llm_calls    INTEGER DEFAULT 0,
+    chars_in     INTEGER DEFAULT 0,
+    chars_out    INTEGER DEFAULT 0,
+    result       TEXT DEFAULT '',
+    error        TEXT DEFAULT '',
+    started_ts   INTEGER DEFAULT 0,
+    finished_ts  INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_director_runs_role ON director_runs(role, id);
+CREATE INDEX IF NOT EXISTS idx_director_runs_ts ON director_runs(started_ts);
+
+CREATE TABLE IF NOT EXISTS director_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    role       TEXT DEFAULT '',
+    kind       TEXT DEFAULT '',
+    body       TEXT DEFAULT '',
+    created_ts INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_director_notes_kind ON director_notes(kind, created_ts);
 """
 
 _local = threading.local()
@@ -479,6 +624,7 @@ def init_db():
     c = conn()
     c.executescript(SCHEMA)
     c.executescript(RADAR_ARMY_SCHEMA)
+    c.executescript(DESK_SCHEMA)
     _migrate(c)
     _ensure_leads_indexes(c)
     c.commit()
@@ -567,7 +713,11 @@ def _migrate(c):
                   ("technologies", "TEXT DEFAULT ''")],
         "sequences": [("stats_json", "TEXT DEFAULT ''")],
         "replies": [("class", "TEXT DEFAULT ''"), ("classified_ts", "INTEGER DEFAULT 0"),
-                    ("soldier_id", "INTEGER DEFAULT 0")],
+                    ("soldier_id", "INTEGER DEFAULT 0"),
+                    ("intent", "TEXT DEFAULT ''"), ("sentiment", "TEXT DEFAULT ''"),
+                    ("objection", "TEXT DEFAULT ''"), ("wants_video", "INTEGER DEFAULT 0"),
+                    ("wants_meeting", "INTEGER DEFAULT 0"), ("desk_state", "TEXT DEFAULT ''"),
+                    ("desk_ts", "INTEGER DEFAULT 0")],
         "army_source_contacts": [("soldier_id", "INTEGER DEFAULT 0")],
         "mailboxes": [("auth_type", "TEXT DEFAULT 'password'"),
                       ("source", "TEXT DEFAULT ''"),
@@ -579,7 +729,14 @@ def _migrate(c):
                       ("oauth_refresh", "TEXT DEFAULT ''"),
                       ("oauth_access", "TEXT DEFAULT ''"),
                       ("oauth_expires", "INTEGER DEFAULT 0"),
-                      ("oauth_email", "TEXT DEFAULT ''")],
+                      ("oauth_email", "TEXT DEFAULT ''"),
+                      ("warmup_start_ts", "INTEGER DEFAULT 0"),
+                      ("warmup_stage", "INTEGER DEFAULT 0"),
+                      ("health_state", "TEXT DEFAULT 'ok'"),
+                      ("bounce_rate", "REAL DEFAULT 0"),
+                      ("paused_until", "INTEGER DEFAULT 0"),
+                      ("bench_reason", "TEXT DEFAULT ''"),
+                      ("restored_ts", "INTEGER DEFAULT 0")],
     }
     for table, columns in additions.items():
         try:
@@ -696,29 +853,109 @@ def update(table, row_id, data):
     execute(sql, [data[k] for k in keys] + [row_id])
 
 
-_CACHE = {}
+_CACHE = {}                # key -> (expires_ts, value)
+_BUSY = {}                 # key -> threading.Event while that key is being worked out
 _CACHE_LOCK = threading.Lock()
+_LOADED = []
 SLOW_SECONDS = 0.15        # an answer slower than this is worth remembering
 CACHE_TTL = 120
 
 
+CACHE_FILE = os.path.join(config.DATA_DIR, "cache.json")
+
+
+def _load_cache():
+    """The last slow answers, so a restart shows the dashboard at once instead of scanning."""
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(saved, dict):
+        return
+    with _CACHE_LOCK:
+        for key, item in saved.items():
+            try:
+                _CACHE[key] = (float(item[0]), item[1])
+            except (TypeError, IndexError, ValueError):
+                continue
+
+
+def _save_cache():
+    try:
+        with _CACHE_LOCK:
+            snapshot = dict(_CACHE)
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _remember(key, compute, ttl, done):
+    """Work out a slow answer off the request thread and keep it for the next one."""
+    try:
+        started = time.time()
+        value = compute()
+        if time.time() - started >= SLOW_SECONDS:
+            with _CACHE_LOCK:
+                _CACHE[key] = (time.time() + ttl, value)
+            _save_cache()
+    except Exception:                                  # noqa: BLE001 - keep the old answer
+        pass
+    finally:
+        with _CACHE_LOCK:
+            _BUSY.pop(key, None)
+        done.set()
+
+
 def cached(key, compute, ttl=CACHE_TTL):
-    """`compute()`, remembered for `ttl` seconds - but only when it was slow to work out.
+    """`compute()`, remembered for `ttl` seconds - and never worked out twice at once.
 
     Counts over a table of a few thousand rows take a millisecond and are always fresh. Over
-    millions of leads the same counts take seconds, and the dashboard asks for them every half
-    minute: those are served from here until they expire or `cache_clear()` is called.
+    tens of millions of leads the same counts take a minute, and the dashboard asks every half
+    minute: those are answered from here, and once the answer is too old it is still served
+    while a single refresh works it out again - so waiting requests never start their own scan.
     """
+    if not _LOADED:
+        _LOADED.append(True)
+        _load_cache()
     now_ts = time.time()
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
         if hit and hit[0] > now_ts:
             return hit[1]
+        stale = hit[1] if hit else None
+        busy = _BUSY.get(key)
+        mine = busy is None
+        if mine:
+            busy = threading.Event()
+            _BUSY[key] = busy
+
+    if not mine:                                    # someone else is already working it out
+        if stale is not None:
+            return stale
+        busy.wait(timeout=300)                      # nothing to show yet: wait for that answer
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+        if hit:
+            return hit[1]
+        return compute()
+
+    if stale is not None:                           # old answer now, fresh one in a moment
+        threading.Thread(target=_remember, args=(key, compute, ttl, busy), daemon=True).start()
+        return stale
+
     started = time.time()
-    value = compute()
+    try:
+        value = compute()
+    finally:
+        with _CACHE_LOCK:
+            _BUSY.pop(key, None)
+        busy.set()
     if time.time() - started >= SLOW_SECONDS:
         with _CACHE_LOCK:
             _CACHE[key] = (time.time() + ttl, value)
+        _save_cache()
     return value
 
 

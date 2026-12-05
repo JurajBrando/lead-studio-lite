@@ -372,6 +372,80 @@ def fetch_bounce_text(box, message_id, size=30000):
             pass
 
 
+
+def _message_text(msg):
+    """The readable text of one message: text/plain first, then text/html without its tags."""
+    plain = ""
+    markup = ""
+    try:
+        if msg.is_multipart():
+            for part in msg.walk():
+                if str(part.get("Content-Disposition") or "").lower().startswith("attachment"):
+                    continue
+                kind = part.get_content_type()
+                if kind == "text/plain" and not plain:
+                    raw = part.get_payload(decode=True) or b""
+                    plain = raw.decode(part.get_content_charset() or "utf-8", "replace")
+                elif kind == "text/html" and not markup:
+                    raw = part.get_payload(decode=True) or b""
+                    markup = raw.decode(part.get_content_charset() or "utf-8", "replace")
+        else:
+            raw = msg.get_payload(decode=True) or b""
+            text = raw.decode(msg.get_content_charset() or "utf-8", "replace")
+            if msg.get_content_type() == "text/html":
+                markup = text
+            else:
+                plain = text
+    except (ValueError, LookupError):
+        pass
+    if plain.strip():
+        return plain.strip()
+    if markup.strip():
+        text = re.sub(r"(?is)<(script|style).*?</\1>", " ", markup)
+        text = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", text)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = html_mod.unescape(text)
+        text = re.sub(r"[ \t]{2,}", " ", text)
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+    return ""
+
+
+def fetch_bodies(box, message_ids, size=200000):
+    """Full readable text for several Message-IDs, over one IMAP connection.
+
+    Returns ({message_id: text}, error). A message that is not found is simply absent.
+    """
+    wanted = [str(item or "").strip() for item in (message_ids or []) if str(item or "").strip()]
+    if not wanted:
+        return {}, ""
+    m, err = imap_open(box)
+    if not m:
+        return {}, err or "IMAP is not configured for this mailbox."
+    out = {}
+    try:
+        m.select("INBOX", readonly=True)
+        for message_id in wanted:
+            typ, data = m.search(None, "HEADER", "Message-ID", '"%s"' % message_id.strip("<>"))
+            if typ != "OK" or not data or not data[0]:
+                continue
+            typ, d = m.fetch(data[0].split()[-1], "(BODY.PEEK[]<0.%d>)" % int(size))
+            if typ != "OK" or not d or not isinstance(d[0], tuple):
+                continue
+            try:
+                msg = email.message_from_bytes(d[0][1])
+            except (ValueError, TypeError):
+                continue
+            out[message_id] = _message_text(msg)
+        return out, ""
+    except (imaplib.IMAP4.error, OSError) as e:
+        return out, "Reading the mailbox failed: %s" % e
+    finally:
+        try:
+            m.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+
+
 def fetch_snippet(box, message_id, chars=400):
     """Best-effort plain-text preview of one message (by Message-ID)."""
     m, err = imap_open(box)

@@ -27,10 +27,10 @@ class RotationTests(unittest.TestCase):
         self.clean()
         self.a = db.insert("mailboxes", {"name": "A", "from_email": "a@rotation-test.com",
                                          "smtp_host": "smtp.test", "imap_host": "imap.test",
-                                         "daily_limit": 2, "last_send_ts": 0, "active": 1})
+                                         "daily_limit": 5, "last_send_ts": 0, "active": 1})
         self.b = db.insert("mailboxes", {"name": "B", "from_email": "b@rotation-test.com",
                                          "smtp_host": "smtp.test", "imap_host": "imap.test",
-                                         "daily_limit": 2, "last_send_ts": 0, "active": 1})
+                                         "daily_limit": 5, "last_send_ts": 0, "active": 1})
 
     def tearDown(self):
         self.clean()
@@ -51,24 +51,24 @@ class RotationTests(unittest.TestCase):
         self.assertEqual([box["name"] for box in order[:2]], ["B", "A"])
 
     def test_a_mailbox_at_its_cap_is_skipped(self):
-        self.sent(self.a, 2)
+        self.sent(self.a, 5)
         order = pipeline.mailbox_candidates()
         self.assertEqual(order[0]["id"], self.b)
         self.assertNotIn(self.a, [box["id"] for box in order])
 
     def test_mailbox_for_picks_the_one_with_room(self):
-        self.sent(self.a, 2)
+        self.sent(self.a, 5)
         self.assertEqual(pipeline.mailbox_for(0)["id"], self.b)
 
     def test_when_every_mailbox_is_capped_the_list_still_has_them(self):
-        self.sent(self.a, 2)
-        self.sent(self.b, 2)
+        self.sent(self.a, 5)
+        self.sent(self.b, 5)
         self.assertEqual(len(pipeline.mailbox_candidates()), 2)
         # run_tick then reports "every mailbox reached its daily limit" instead of sending.
-        self.assertEqual(pipeline.sent_today(self.a), 2)
+        self.assertEqual(pipeline.sent_today(self.a), 5)
 
     def test_an_explicit_mailbox_is_never_swapped(self):
-        self.sent(self.a, 2)
+        self.sent(self.a, 5)
         self.assertEqual(pipeline.mailbox_for(self.a)["id"], self.a)
 
 

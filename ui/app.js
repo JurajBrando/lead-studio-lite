@@ -21,6 +21,11 @@
     upgrades: [],
     upgradesLoaded: false,
     chatHistory: [],
+    operatorHistory: [],
+    operatorStatus: null,
+    operatorBusy: false,
+    objectives: null,
+    goalsBusy: false,
     llmProviders: null,
     llmPresets: [],
     social: null,
@@ -390,7 +395,33 @@
     }).join('') + '</div>';
   }
 
+  // The dashboard re-renders on a timer and after every action; keep what is being typed.
+  var DRAFT_IDS = ['op-input', 'op-goal-text'];
+
+  function captureDrafts() {
+    var out = {};
+    DRAFT_IDS.forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el || !el.value) return;
+      out[id] = { value: el.value, focused: document.activeElement === el,
+                  start: el.selectionStart, end: el.selectionEnd };
+    });
+    return out;
+  }
+
+  function restoreDrafts(out) {
+    Object.keys(out || {}).forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.value = out[id].value;
+      if (!out[id].focused) return;
+      el.focus();
+      try { el.setSelectionRange(out[id].start, out[id].end); } catch (e) {}
+    });
+  }
+
   function render() {
+    var drafts = captureDrafts();
     var d = state.data;
     if (!d) {
       if (state.view !== 'find') return;
@@ -431,7 +462,10 @@
     }
     if (DAILY.indexOf(state.view) >= 0) html = dailyTabs(state.view) + html;
     if (PIPELINE.some(function (s) { return s.v === state.view; })) html = pipelineBar(state.view) + html;
+    document.body.classList.toggle('wide-browser',
+      state.view === 'dashboard' && RA.ovTab === 'browser');
     view.innerHTML = html;
+    restoreDrafts(drafts);
     if (state.view === 'leads') wireLeads();
     if (state.view === 'domains') wireDomains();
     if (state.view === 'leads') startLeadPoll();
@@ -471,8 +505,25 @@
       '<button class="btn" data-act="import">Import leads</button>' +
       '<button class="btn primary" data-act="tick">Send next now</button>');
 
+    html += '<div class="inbox-tabs" style="margin-bottom:12px">' +
+      '<button class="chip' + (RA.ovTab === 'browser' ? '' : ' on') + '" data-ov-tab="today">Today</button>' +
+      '<button class="chip' + (RA.ovTab === 'browser' ? ' on' : '') + '" data-ov-tab="browser">Browser</button>' +
+      '</div>';
+
+    if (RA.ovTab === 'browser') {
+      html += browserPanel();
+      html += operatorCard(d);
+      setTimeout(wireDashboard, 0);
+      setTimeout(wireOperator, 0);
+      setTimeout(wireBrowser, 0);
+      return html;
+    }
+
+    html += operatorCard(d);
+
+    var setupCard = '';
     if (!onboarded || doneCount < checklist.length) {
-      html += '<div class="card" style="margin-bottom:14px"><div class="card-head"><h2>Get set up</h2>' +
+      setupCard = '<div class="card"><div class="card-head"><h2>Get set up</h2>' +
         '<div class="spacer"></div><span class="badge ' + (doneCount >= checklist.length ? 'green' : 'blue') + '">' +
         doneCount + ' of ' + checklist.length + '</span></div><div class="checklist">' +
         checklist.map(function (c, i) {
@@ -481,6 +532,10 @@
             (c.done ? '' : '<button class="btn sm" data-go="' + c.go + '">Start</button>') + '</div>';
         }).join('') + '</div></div>';
     }
+    html += setupCard
+      ? '<div class="grid cols-2" style="margin-bottom:14px;align-items:start">' + setupCard +
+        operatorGoalsCard() + '</div>'
+      : operatorGoalsCard();
 
     html += '<div class="grid cols-4" style="margin-bottom:14px">' +
       kpi('Leads', num(s.leads_total), num(s.leads_new) + ' never contacted', '') +
@@ -488,6 +543,17 @@
       kpi('Replies', num(s.replies_total), replyRate + ' of everything sent', 'green') +
       kpi('In sequence', num(s.running), num(s.due_now) + ' due right now', 'amber') +
       '</div>';
+
+    var dl = d.deliver || {};
+    if (dl.cap_today) {
+      var dlTone = dl.held ? 'red' : (dl.resting ? 'amber' : 'green');
+      html += '<div class="card tight" style="margin-bottom:14px"><div class="row" style="align-items:center;gap:12px">' +
+        '<span class="badge ' + dlTone + '">Sender health</span>' +
+        '<span class="small">' + num(dl.sends_today) + ' of ' + num(dl.cap_today) + ' today</span>' +
+        '<span class="small dim">' + num(dl.held || 0) + ' domain(s) on hold &middot; ' +
+        num(dl.resting || 0) + ' mailbox(es) resting</span>' +
+        '<div class="spacer"></div><a class="btn sm ghost" href="#mailboxes">Open</a></div></div>';
+    }
 
     var stages = ['new', 'contacted', 'replied', 'interested', 'won'];
     var maxStage = Math.max.apply(null, stages.map(function (k) { return s.by_status[k] || 0; }).concat([1]));
@@ -530,6 +596,7 @@
 
     setTimeout(loadEvents, 30);
     setTimeout(wireDashboard, 0);
+    setTimeout(wireOperator, 0);
     return html;
   }
 
@@ -558,6 +625,558 @@
   function wireDashboard() {
     $$('[data-go]').forEach(function (b) {
       b.onclick = function () { state.view = b.dataset.go; render(); };
+    });
+    $$('[data-ov-tab]').forEach(function (b) {
+      b.onclick = function () {
+        RA.ovTab = b.dataset.ovTab || 'today';
+        render();
+      };
+    });
+  }
+
+  // ---- Browser: a real Chrome the operator drives, under Overview
+  function browserPanel() {
+    return '<div class="card browser-card" id="browser-card">' +
+      '<div class="card-head"><div><h2>Live browser</h2>' +
+      '<div class="card-sub">A real Chrome page. Click anywhere on it to click the site, then just type - your keys go to the page.</div></div>' +
+      '<div class="spacer"></div><span class="badge grey" id="browser-state">idle</span>' +
+      '<button class="btn sm ghost shrink" id="browser-close">Close browser</button></div>' +
+      '<div class="row browser-bar">' +
+      '<input type="text" id="browser-url" placeholder="https://example.com" autocomplete="off">' +
+      '<button class="btn primary shrink" id="browser-go">Go</button>' +
+      '<button class="btn sm ghost shrink" id="browser-back">Back</button>' +
+      '<button class="btn sm ghost shrink" id="browser-reload">Reload</button>' +
+      '<button class="btn sm ghost shrink" id="browser-show">Open in my browser</button></div>' +
+      '<div class="browser-grid">' +
+      '<div class="browser-main">' +
+      '<div class="browser-shot" id="browser-shot"><div class="empty small">No page open yet. Type a URL and press Go.</div></div>' +
+      '<div class="browser-foot small dim"><span id="browser-hint">Click the page to use it, then type. Enter, Tab and Backspace work too.</span>' +
+      '<span class="spacer"></span><span id="browser-keys-note"></span></div>' +
+      '<input type="text" id="browser-keys" class="browser-keys" autocomplete="off" spellcheck="false" aria-label="Type into the page">' +
+      '</div>' +
+      '<div class="browser-side"><div class="small dim" id="browser-title">-</div>' +
+      '<div class="browser-els" id="browser-els"></div></div></div>' +
+      '<div class="browser-log small" id="browser-log"></div>' +
+      '</div>';
+  }
+
+  function browserNote(text) {
+    var log = $('#browser-log');
+    if (!log || !text) return;
+    var line = document.createElement('div');
+    line.className = 'bline';
+    line.textContent = '> ' + text;
+    log.insertBefore(line, log.firstChild);
+    while (log.childNodes.length > 40) log.removeChild(log.lastChild);
+  }
+
+  function browserCall(path, body, note) {
+    var badge = $('#browser-state');
+    if (badge) { badge.textContent = 'working...'; badge.className = 'badge amber'; }
+    call(path, body).then(function (res) {
+      if (res && res.ok === false && res.error) browserNote(res.error);
+      else if (note) browserNote(note);
+      renderBrowser(res);
+    });
+  }
+
+  function renderBrowser(st) {
+    var shotBox = $('#browser-shot');
+    if (!shotBox) return;
+    var badge = $('#browser-state');
+    if (!st || st.ok === false) {
+      shotBox.innerHTML = '<div class="empty small">' + h((st && st.error) || 'The browser did not answer.') + '</div>';
+      if (badge) { badge.textContent = 'error'; badge.className = 'badge red'; }
+      return;
+    }
+    if (badge) {
+      badge.textContent = st.idle ? 'idle' : 'live';
+      badge.className = 'badge ' + (st.idle ? 'grey' : 'green');
+    }
+    if (st.typed !== undefined) return;        // a keystroke reply carries no page picture
+    var urlBox = $('#browser-url');
+    if (urlBox && st.url && document.activeElement !== urlBox) urlBox.value = st.url;
+    var titleBox = $('#browser-title');
+    if (titleBox) {
+      titleBox.innerHTML = st.idle ? 'Nothing open.' :
+        '<strong>' + h(st.title || '(no title)') + '</strong><br>' + h(st.url);
+    }
+    if (st.shot) {
+      shotBox.innerHTML = '<img alt="page" src="' + st.shot + '">';
+    } else if (st.idle) {
+      shotBox.innerHTML = '<div class="empty small">No page open yet. Type a URL and press Go.</div>';
+    }
+    var els = $('#browser-els');
+    if (!els) return;
+    if (!st.elements || !st.elements.length) {
+      els.innerHTML = st.idle ? '' : '<div class="small dim">No clickable elements found.</div>';
+      return;
+    }
+    els.innerHTML = st.elements.map(function (e) {
+      var action = e.action || 'click';
+      var field = action === 'type' || action === 'select';
+      return '<div class="bel"><span class="tag">' + h(e.tag) + '</span>' +
+        '<span class="grow">' + h(e.label || '(no label)') + '</span>' +
+        (field ? '<input class="bel-in" data-bel-in="' + e.i + '" placeholder="value">' : '') +
+        '<button class="btn sm" data-bel-act="' + action + '" data-bel-idx="' + e.i + '">' +
+        (action === 'select' ? 'Select' : field ? 'Type' : 'Click') + '</button></div>';
+    }).join('');
+    $$('[data-bel-act]').forEach(function (b) {
+      b.onclick = function () {
+        var i = Number(b.dataset.belIdx);
+        var act = b.dataset.belAct;
+        var body = { action: act, index: i };
+        if (act === 'type' || act === 'select') {
+          var inp = $('[data-bel-in="' + i + '"]');
+          body.value = inp ? inp.value : '';
+          body.submit = false;
+        }
+        browserCall('/api/browser/act', body, act + ' #' + i);
+      };
+    });
+  }
+
+  function wireBrowser() {
+    var go = $('#browser-go');
+    var urlBox = $('#browser-url');
+    if (go) go.onclick = function () {
+      var url = urlBox ? urlBox.value.trim() : '';
+      if (!url) return;
+      browserCall('/api/browser/open', { url: url }, 'open ' + url);
+    };
+    if (urlBox) urlBox.onkeydown = function (ev) { if (ev.key === 'Enter' && go) go.click(); };
+    var back = $('#browser-back');
+    if (back) back.onclick = function () { browserCall('/api/browser/act', { action: 'back' }, 'back'); };
+    var reload = $('#browser-reload');
+    if (reload) reload.onclick = function () { browserCall('/api/browser/act', { action: 'reload' }, 'reload'); };
+    var close = $('#browser-close');
+    if (close) close.onclick = function () { browserCall('/api/browser/close', {}, 'browser closed'); };
+    var show = $('#browser-show');
+    if (show) show.onclick = function () {
+      var url = urlBox ? urlBox.value.trim() : '';
+      if (!url) { browserNote('Open a page first, then send it to your browser.'); return; }
+      call('/api/browser/show', { url: url }).then(function (res) {
+        browserNote(res && res.ok ? 'opened in your own browser: ' + url : ((res && res.error) || 'could not open'));
+      });
+    };
+    wirePage();
+    browserCall('/api/browser/state', undefined, '');   // GET: the state route takes no body
+  }
+
+  // The page picture is the page: a click is a click, and keys go to the site.
+  function wirePage() {
+    var box = $('#browser-shot');
+    var cap = $('#browser-keys');
+    if (!box) return;
+    box.onclick = function (ev) {
+      var img = box.querySelector('img');
+      if (!img || ev.target !== img) return;
+      var r = img.getBoundingClientRect();
+      if (!r.width) return;
+      var scale = r.width / 1440;                 // the browser viewport width in webbrowse.py
+      var x = Math.round((ev.clientX - r.left) / scale);
+      var y = Math.round((ev.clientY - r.top) / scale);
+      if (cap) { try { cap.focus({ preventScroll: true }); } catch (e) { cap.focus(); } }
+      var note = $('#browser-keys-note');
+      if (note) note.textContent = 'click ' + x + ', ' + y;
+      browserCall('/api/browser/act', { action: 'mouse', x: x, y: y }, 'click ' + x + ',' + y);
+    };
+    if (!cap) return;
+    var buf = '';
+    var flushTimer = null;
+    var shotTimer = null;
+    function refreshShot() {
+      if (shotTimer) clearTimeout(shotTimer);
+      shotTimer = setTimeout(function () {
+        call('/api/browser/act', { action: 'read' }).then(renderBrowser);
+      }, 650);
+    }
+    function flush() {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      if (!buf) return;
+      var text = buf;
+      buf = '';
+      call('/api/browser/act', { action: 'keys', text: text, key: '' }).then(function (res) {
+        if (res && res.ok === false && res.error) browserNote(res.error);
+      });
+      refreshShot();
+    }
+    function sendKey(k) {
+      flush();
+      call('/api/browser/act', { action: 'keys', text: '', key: k }).then(function (res) {
+        if (res && res.ok === false && res.error) { browserNote(res.error); return; }
+        if (k === 'Enter' || k === 'Tab') refreshShot();
+      });
+    }
+    var SPECIAL = ['Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'ArrowUp', 'ArrowDown',
+                   'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'];
+    cap.onkeydown = function (ev) {
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;      // leave app shortcuts alone
+      var k = ev.key;
+      if (SPECIAL.indexOf(k) >= 0) {
+        ev.preventDefault();
+        sendKey(k);
+        return;
+      }
+      if (k && k.length === 1) {
+        ev.preventDefault();
+        buf += k;
+        if (flushTimer) clearTimeout(flushTimer);
+        flushTimer = setTimeout(flush, 220);
+      }
+    };
+    cap.onblur = function () { flush(); };
+  }
+
+  // ---- A.I. Operator: the full-access agent that sits above Get set up
+  function operatorCard(d) {
+    var st = state.operatorStatus || {};
+    var ready = !!st.configured;
+    var badge = ready ? ((st.provider || 'NVIDIA NIM') + ' - ' + (st.model || ''))
+                      : 'checking the NVIDIA connection...';
+    return '<div class="card operator" id="operator-card" style="margin-bottom:14px">' +
+      '<div class="card-head">' +
+      '<div class="op-mark">AI</div>' +
+      '<div><h2>A.I. Operator</h2><div class="card-sub">Full user access - the workspace, your files, the terminal and every connected service.</div></div>' +
+      '<div class="spacer"></div>' +
+      '<span class="badge ' + (ready ? 'green' : 'grey') + '" id="op-status">' + h(badge) + '</span>' +
+      '<button class="btn sm ghost" id="op-learn">Learn</button>' +
+      '<button class="btn sm ghost" id="op-clear">Clear</button>' +
+      '</div>' +
+      '<div class="op-log" id="op-log"></div>' +
+      '<div class="op-agents" id="op-agents"></div>' +
+      '<div class="op-suggest" id="op-suggest">' +
+      ['What should I do today?', 'Find 25 leads for my best offer', 'Check my connections', 'Run the next send', 'Learn from my replies'].map(function (s) {
+        return '<button class="chip op-chip" data-op="' + h(s) + '">' + h(s) + '</button>';
+      }).join('') +
+      '</div>' +
+      '<div class="row" style="margin-top:10px">' +
+      '<input type="text" id="op-input" placeholder="Tell the operator what to do - it has full access to the workspace and this computer" autocomplete="off">' +
+      '<button class="btn primary" id="op-send" style="max-width:96px">Run</button>' +
+      '</div>' +
+      '<div class="hint small dim" style="margin-top:8px">NVIDIA NIM. It can read and change the workspace, write files, run commands, and use every API key and MCP server in Settings; destructive actions only run when you ask for them.</div>' +
+      '</div>';
+  }
+
+  // ---- A.I. Operator: standing goals, kept as long-term memory
+  var GOAL_BUDGET = 6;
+
+  function operatorGoalsCard() {
+    var goals = state.objectives || [];
+    var open = goals.filter(function (g) { return g.status !== 'done'; }).length;
+    return '<div class="card operator-goals" id="op-goals">' +
+      '<div class="card-head"><div><h2>Daily goals</h2>' +
+      '<div class="card-sub">Long-term memory - the operator keeps working through these until they are done.</div></div>' +
+      '<div class="spacer"></div><span class="badge ' + (open ? 'blue' : 'grey') + '" id="op-goals-count">' +
+      open + ' open</span></div>' +
+      '<div class="op-goal-list" id="op-goal-list"><div class="small dim">Loading...</div></div>' +
+      '<textarea id="op-goal-text" rows="3" placeholder="One goal per line - e.g. Find 25 dental leads in Slovakia, enroll them, then draft the first email"></textarea>' +
+      '<div class="row" style="margin-top:8px">' +
+      '<button class="btn primary sm" id="op-goal-save">Add goals</button>' +
+      '<button class="btn sm" id="op-goal-run-all">Run open goals</button>' +
+      '<button class="btn sm ghost" id="op-goal-stop" style="display:' +
+      (state.goalsBusy ? '' : 'none') + '">Stop</button>' +
+      '</div>' +
+      '<div class="hint small dim" id="op-goal-status" style="margin-top:6px">It records its progress after each run, so it picks up where it stopped.</div>' +
+      '</div>';
+  }
+
+  function renderObjectives() {
+    var box = $('#op-goal-list');
+    if (!box) return;
+    var goals = state.objectives || [];
+    if (!goals.length) {
+      box.innerHTML = '<div class="op-empty">No goals yet. Write today\'s goals below.</div>';
+      return;
+    }
+    box.innerHTML = goals.map(function (g) {
+      var st = g.status || 'open';
+      var done = st === 'done';
+      var note = String(g.note || '').replace(/^(done|next):\s*/i, '');
+      return '<div class="op-goal ' + h(st) + '">' +
+        '<div class="op-goal-top"><span class="badge ' + (done ? 'green' : (st === 'active' ? 'amber' : 'grey')) + '">' + h(st) + '</span>' +
+        '<div class="grow"><strong>' + h(g.objective) + '</strong>' +
+        (note ? '<div class="t-sub">' + h(note.slice(0, 220)) + '</div>' : '') +
+        (g.steps ? '<div class="t-sub dim">' + g.steps + ' tool call(s), ' + g.runs + ' run(s)</div>' : '') +
+        '</div></div>' +
+        '<div class="row" style="margin-top:6px">' +
+        (done ? '' : '<button class="btn sm" data-goal-run="' + g.id + '">' + (st === 'active' ? 'Continue' : 'Run') + '</button>') +
+        (done ? '<button class="btn sm ghost" data-goal-open="' + g.id + '">Reopen</button>' : '<button class="btn sm ghost" data-goal-done="' + g.id + '">Done</button>') +
+        '<button class="btn sm ghost" data-goal-del="' + g.id + '">Remove</button>' +
+        '</div></div>';
+    }).join('');
+    updateGoalsBadge();
+  }
+
+  function updateGoalsBadge() {
+    var badge = $('#op-goals-count');
+    if (!badge) return;
+    var open = (state.objectives || []).filter(function (g) { return g.status !== 'done'; }).length;
+    badge.textContent = open + ' open';
+    badge.className = 'badge ' + (open ? 'blue' : 'grey');
+  }
+
+  function loadObjectives() {
+    if (!$('#op-goal-list')) return;
+    call('/api/operator/objectives').then(function (r) {
+      if (!r || !r.ok) {
+        var box = $('#op-goal-list');
+        if (box) box.innerHTML = '<div class="small dim">' + h((r && r.error) || 'Could not load goals.') + '</div>';
+        return;
+      }
+      state.objectives = r.objectives || [];
+      renderObjectives();
+    });
+  }
+
+  function goalStatus(text, bad) {
+    var box = $('#op-goal-status');
+    if (!box) return;
+    box.textContent = text;
+    box.style.color = bad ? 'var(--red)' : '';
+  }
+
+  function saveObjectives() {
+    var box = $('#op-goal-text');
+    if (!box) return;
+    var text = box.value.trim();
+    if (!text) { goalStatus('Write at least one goal first.', true); return; }
+    call('/api/operator/objective/save', { text: text }).then(function (r) {
+      if (!r || !r.ok) { goalStatus((r && r.error) || 'Could not save the goals.', true); return; }
+      box.value = '';
+      state.objectives = r.objectives || [];
+      renderObjectives();
+      goalStatus(r.added ? r.added + ' goal(s) added.' : 'Those goals are already on the list.');
+    });
+  }
+
+  function setGoalStatus(id, status) {
+    call('/api/operator/objective/update', { id: id, status: status }).then(function (r) {
+      if (!r || !r.ok) { goalStatus((r && r.error) || 'Could not update the goal.', true); return; }
+      state.objectives = r.objectives || [];
+      renderObjectives();
+    });
+  }
+
+  function removeGoal(id) {
+    call('/api/operator/objective/delete', { id: id }).then(function (r) {
+      if (!r || !r.ok) { goalStatus((r && r.error) || 'Could not remove the goal.', true); return; }
+      state.objectives = r.objectives || [];
+      renderObjectives();
+    });
+  }
+
+  function stopGoals() {
+    state.goalsBusy = false;
+    var stop = $('#op-goal-stop');
+    if (stop) stop.style.display = 'none';
+    goalStatus('Stopped. Press Continue on a goal to pick it up again.');
+  }
+
+  function runGoalQueue(ids, index, budget) {
+    if (!state.goalsBusy) return;
+    if (index >= ids.length) {
+      state.goalsBusy = false;
+      var stop = $('#op-goal-stop');
+      if (stop) stop.style.display = 'none';
+      goalStatus('Finished this pass. Press Run open goals again to keep going.');
+      return;
+    }
+    var id = ids[index];
+    var goal = (state.objectives || []).filter(function (g) { return g.id === id; })[0] || {};
+    goalStatus('Working on "' + String(goal.objective || '').slice(0, 70) + '" - step ' +
+      (GOAL_BUDGET - budget + 1) + ' of ' + GOAL_BUDGET + '...');
+    call('/api/operator/objective/run', { id: id, cycles: 1 }).then(function (r) {
+      if (!state.goalsBusy) return;
+      if (!r || !r.ok) {
+        goalStatus((r && r.error) || 'The operator did not answer.', true);
+        state.goalsBusy = false;
+        var stop = $('#op-goal-stop');
+        if (stop) stop.style.display = 'none';
+        return;
+      }
+      state.objectives = r.objectives || state.objectives;
+      renderObjectives();
+      if (r.done || budget <= 1) {
+        setTimeout(function () { runGoalQueue(ids, index + 1, GOAL_BUDGET); }, 400);
+      } else {
+        setTimeout(function () { runGoalQueue(ids, index, budget - 1); }, 400);
+      }
+    });
+  }
+
+  function runGoals(ids) {
+    if (state.goalsBusy || !ids.length) return;
+    state.goalsBusy = true;
+    var stop = $('#op-goal-stop');
+    if (stop) stop.style.display = '';
+    runGoalQueue(ids, 0, GOAL_BUDGET);
+  }
+
+  function renderOperatorLog() {
+    var log = $('#op-log');
+    if (!log) return;
+    if (!state.operatorHistory.length) {
+      log.innerHTML = '<div class="op-empty">Ask for a campaign, a list, a send or a cleanup - or press ' +
+        '<b>What should I do today?</b> The operator reads the workspace first, then acts.</div>';
+      return;
+    }
+    log.innerHTML = state.operatorHistory.map(function (m) {
+      if (m.role === 'step') {
+        return '<div class="op-step ' + (m.ok ? 'ok' : 'bad') + '">' +
+          '<span>' + (m.ok ? 'done' : 'failed') + '</span> ' + h(m.tool) +
+          (m.preview ? ' <span class="dim">' + h(m.preview) + '</span>' : '') + '</div>';
+      }
+      var mine = m.role === 'user';
+      return '<div class="op-msg ' + (mine ? 'me' : 'ai') + '">' +
+        h(m.content).replace(/\n/g, '<br>') + '</div>';
+    }).join('');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  var agentsTimer = null;
+
+  function renderOperatorAgents(rows) {
+    var box = $('#op-agents');
+    if (!box) return;
+    if (!rows || !rows.length) { box.innerHTML = ''; return; }
+    box.innerHTML = '<div class="hint small dim" style="margin-top:8px">Subagents - click one to read its result</div>' +
+      rows.slice(0, 8).map(function (a) {
+        var cls = a.status === 'done' ? 'ok' : (a.status === 'failed' ? 'bad' : '');
+        return '<div class="op-step ' + cls + '" data-agent="' + a.id + '" style="cursor:pointer">' +
+          '<span>' + h(a.status) + '</span> #' + a.id + ' ' + h(String(a.task || '').slice(0, 90)) +
+          (a.preview ? ' <span class="dim">' + h(String(a.preview).slice(0, 90)) + '</span>' : '') +
+          '</div>';
+      }).join('');
+  }
+
+  function loadOperatorAgents() {
+    call('/api/operator/agents').then(function (r) {
+      if (r && r.ok) renderOperatorAgents(r.agents);
+    });
+  }
+
+  function wireOperator() {
+    renderOperatorLog();
+    var send = $('#op-send');
+    if (send) send.onclick = sendOperator;
+    var input = $('#op-input');
+    if (input) input.onkeydown = function (e) { if (e.key === 'Enter') sendOperator(); };
+    $$('.op-chip').forEach(function (b) {
+      b.onclick = function () {
+        var box = $('#op-input');
+        if (box) box.value = b.dataset.op;
+        sendOperator();
+      };
+    });
+    var learn = $('#op-learn');
+    if (learn) learn.onclick = function () {
+      learn.disabled = true;
+      call('/api/operator/learn', {}).then(function (r) {
+        learn.disabled = false;
+        state.operatorHistory.push({ role: 'assistant',
+          content: (r && (r.message || r.error)) || 'No reply.' });
+        renderOperatorLog();
+      });
+    };
+    var agentBox = $('#op-agents');
+    if (agentBox) agentBox.onclick = function (e) {
+      var row = e.target.closest('[data-agent]');
+      if (!row) return;
+      call('/api/operator/agent/read', { id: Number(row.dataset.agent) }).then(function (r) {
+        if (!r || !r.ok) return;
+        var a = r.agent || {};
+        state.operatorHistory.push({ role: 'assistant',
+          content: 'Subagent #' + a.id + ' (' + a.status + '): ' + (a.task || '') +
+            '\n\n' + (a.result || '(no result yet)') });
+        renderOperatorLog();
+      });
+    };
+    loadOperatorAgents();
+    if (agentsTimer) clearInterval(agentsTimer);
+    agentsTimer = setInterval(function () {
+      if (!$('#op-agents')) { clearInterval(agentsTimer); agentsTimer = null; return; }
+      loadOperatorAgents();
+    }, 5000);
+    var clear = $('#op-clear');
+    if (clear) clear.onclick = function () {
+      state.operatorHistory = [];
+      renderOperatorLog();
+    };
+    var goalSave = $('#op-goal-save');
+    if (goalSave) goalSave.onclick = saveObjectives;
+    var goalRunAll = $('#op-goal-run-all');
+    if (goalRunAll) goalRunAll.onclick = function () {
+      var ids = (state.objectives || []).filter(function (g) { return g.status !== 'done'; })
+        .map(function (g) { return g.id; });
+      if (!ids.length) { goalStatus('No open goals - add one first.', true); return; }
+      runGoals(ids);
+    };
+    var goalStop = $('#op-goal-stop');
+    if (goalStop) goalStop.onclick = stopGoals;
+    var goalList = $('#op-goal-list');
+    if (goalList) goalList.onclick = function (e) {
+      var b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.goalRun) runGoals([Number(b.dataset.goalRun)]);
+      else if (b.dataset.goalDone) setGoalStatus(Number(b.dataset.goalDone), 'done');
+      else if (b.dataset.goalOpen) setGoalStatus(Number(b.dataset.goalOpen), 'open');
+      else if (b.dataset.goalDel) removeGoal(Number(b.dataset.goalDel));
+    };
+    loadObjectives();
+    if (!state.operatorStatus) {
+      call('/api/operator/status').then(function (r) {
+        if (!r || !r.ok) return;
+        state.operatorStatus = r;
+        var badge = $('#op-status');
+        if (!badge) return;
+        badge.className = 'badge ' + (r.configured ? 'green' : 'amber');
+        badge.textContent = r.configured
+          ? ((r.provider || 'NVIDIA NIM') + ' - ' + (r.model || '')) : 'no NVIDIA key';
+      });
+    }
+  }
+
+  function sendOperator() {
+    if (state.operatorBusy) return;
+    var input = $('#op-input');
+    if (!input) return;
+    var message = input.value.trim();
+    if (!message) return;
+    input.value = '';
+    state.operatorHistory.push({ role: 'user', content: message });
+    renderOperatorLog();
+    state.operatorBusy = true;
+    var btn = $('#op-send');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
+    var log = $('#op-log');
+    if (log) {
+      var wait = document.createElement('div');
+      wait.className = 'op-step';
+      wait.id = 'op-wait';
+      wait.innerHTML = '<span class="spin"></span> working - it may run several tools, this can take a minute';
+      log.appendChild(wait);
+      log.scrollTop = log.scrollHeight;
+    }
+    call('/api/operator', {
+      message: message,
+      history: state.operatorHistory.slice(0, -1).slice(-10)
+    }).then(function (r) {
+      var wait = $('#op-wait');
+      if (wait) wait.remove();
+      state.operatorBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = 'Run'; }
+      if (!r || !r.ok) {
+        state.operatorHistory.push({ role: 'assistant', content: (r && r.error) || 'The operator did not answer.' });
+      } else {
+        (r.steps || []).forEach(function (s) {
+          state.operatorHistory.push({ role: 'step', tool: s.tool, ok: s.ok, preview: s.preview });
+        });
+        state.operatorHistory.push({ role: 'assistant', content: r.answer || '(no answer)' });
+      }
+      renderOperatorLog();
+      loadOperatorAgents();
+      if (r && r.ok && (r.steps || []).length) setTimeout(function () { refresh(); }, 500);
     });
   }
 
@@ -1702,12 +2321,24 @@
       html += '<div class="callout"><strong>Replies need IMAP.</strong> Add an IMAP server to a mailbox in ' +
         'Mailboxes so Lead Studio can see who answered, and stop their sequence automatically.</div>';
     }
-    html += '<div class="card" id="inbox-card"><div class="small dim">Loading replies...</div></div>';
-    setTimeout(function () { loadInbox(0); }, 20);
+    var sentTotal = (d.stats || {}).sends_total || 0;
+    var replyTotal = (d.stats || {}).replies_total || 0;
+    html += '<div class="inbox-tabs">' +
+      '<button class="chip' + (RA.inboxTab === 'sent' || RA.inboxTab === 'desk' ? '' : ' on') + '" data-inbox-tab="replies">Replies ' +
+      num(replyTotal) + '</button>' +
+      '<button class="chip' + (RA.inboxTab === 'sent' ? ' on' : '') + '" data-inbox-tab="sent">Sent ' +
+      num(sentTotal) + '</button>' +
+      '<button class="chip' + (RA.inboxTab === 'desk' ? ' on' : '') + '" data-inbox-tab="desk">Reply desk ' +
+      num((d.desks || {}).reply_waiting || 0) + '</button></div>';
+    html += '<div class="card" id="inbox-card"><div class="small dim">Loading...</div></div>';
+    setTimeout(function () { loadInbox(RA.inboxMailbox || 0); }, 20);
     return html;
   }
 
   function loadInbox(mailboxId) {
+    RA.inboxMailbox = Number(mailboxId) || 0;
+    if (RA.inboxTab === 'sent') { loadSent(RA.inboxMailbox); return; }
+    if (RA.inboxTab === 'desk') { loadDesk(); return; }
     call('/api/inbox?limit=200' + (mailboxId ? '&mailbox_id=' + mailboxId : '') + (RA.inboxClass ? '&class=' + RA.inboxClass : '')).then(function (res) {
       var card = $('#inbox-card');
       if (!card) return;
@@ -1743,6 +2374,7 @@
             ' · ' + fmtWhen(r.received_ts) + '</div>' +
             (r.snippet ? '<div class="small muted" style="margin-top:4px">' + h(r.snippet) + '</div>' : '') +
             '</div><div class="nowrap">' + replyClassSelect(r) + ' ' +
+            '<button class="btn sm" data-thread-reply="' + r.id + '">Open</button> ' +
             (r.seen ? '' : '<button class="btn sm ghost" data-seen="' + r.id + '">Mark read</button>') +
             '</div></div>';
         }).join('') + '</div>';
@@ -1752,6 +2384,9 @@
               loadInbox(mailboxId); refresh();
             });
           };
+        });
+        $$('[data-thread-reply]').forEach(function (b) {
+          b.onclick = function () { openThread({ reply_id: Number(b.dataset.threadReply) }); };
         });
       }
       var select = $('#inbox-box');
@@ -1764,7 +2399,101 @@
   }
 
   function wireInbox() {
+    $$('[data-inbox-tab]').forEach(function (b) {
+      b.onclick = function () {
+        RA.inboxTab = b.dataset.inboxTab || 'replies';
+        $$('[data-inbox-tab]').forEach(function (o) { o.classList.toggle('on', o === b); });
+        loadInbox(RA.inboxMailbox || 0);
+      };
+    });
+  }
 
+  // The sent half of the inbox: every email any mailbox sent, newest first.
+  function loadSent(mailboxId) {
+    call('/api/sends?limit=200' + (mailboxId ? '&mailbox_id=' + mailboxId : '')).then(function (res) {
+      var card = $('#inbox-card');
+      if (!card) return;
+      if (!res.ok) { card.innerHTML = '<div class="small dim">' + h(res.error) + '</div>'; return; }
+      var boxes = res.mailboxes || [];
+      var head = '<div class="card-head"><h2>Sent</h2><div class="spacer"></div>' +
+        '<span class="badge grey">' + num(res.total) + ' sent</span> ' +
+        '<span class="badge blue">' + num(res.today) + ' today</span> ' +
+        '<select id="inbox-box" style="max-width:270px"><option value="0">All mailboxes - ' +
+        num(boxes.length) + '</option>' + boxes.map(function (b) {
+          return '<option value="' + b.id + '"' + (Number(mailboxId) === b.id ? ' selected' : '') +
+            '>' + h(b.name) + (b.today ? ' - ' + b.today + ' today' : '') +
+            ' (' + num(b.total) + ')</option>';
+        }).join('') + '</select></div>';
+      if (!res.sends.length) {
+        card.innerHTML = head + '<div class="empty"><div class="big">Nothing sent yet</div>' +
+          '<p>Every email any mailbox sends shows up here, and opens with what came back.</p></div>';
+      } else {
+        card.innerHTML = head + '<div class="list">' + res.sends.map(function (s) {
+          var badge = s.status === 'sent' ? 'green' : (s.status === 'failed' ? 'red' : 'amber');
+          return '<div class="list-item"><div class="avatar">' +
+            h((s.to_email || '?').slice(0, 2).toUpperCase()) + '</div>' +
+            '<div class="grow"><div><strong>' + h(s.subject || '(no subject)') + '</strong> ' +
+            '<span class="badge ' + badge + '">' + h(s.status || 'sent') + '</span> ' +
+            (s.mailbox_name ? '<span class="badge grey">' + h(s.mailbox_name) + '</span>' : '') +
+            (s.opens ? ' <span class="badge blue">' + num(s.opens) + ' opens</span>' : '') +
+            (s.clicks ? ' <span class="badge violet">' + num(s.clicks) + ' clicks</span>' : '') +
+            '</div><div class="t-sub">' + h(s.to_email) + (s.company ? ' - ' + h(s.company) : '') +
+            ' - ' + fmtWhen(s.sent_ts) + '</div>' +
+            (s.error ? '<div class="small" style="color:var(--red);margin-top:4px">' + h(s.error) +
+              '</div>' : '') +
+            '</div><div class="nowrap"><button class="btn sm" data-thread-send="' + s.id +
+            '">Open</button></div></div>';
+        }).join('') + '</div>';
+        $$('[data-thread-send]').forEach(function (b) {
+          b.onclick = function () { openThread({ send_id: Number(b.dataset.threadSend) }); };
+        });
+      }
+      var select = $('#inbox-box');
+      if (select) select.onchange = function () { loadSent(Number(select.value) || 0); };
+    });
+  }
+
+  // One conversation: what we sent first, then what came back.
+  function openThread(params) {
+    var url = '/api/thread?' + (params.reply_id ? 'reply_id=' + params.reply_id
+                                                : 'send_id=' + params.send_id);
+    call(url).then(function (res) {
+      if (!res.ok) { toast(res.error || 'Could not open that email', 'err'); return; }
+      if (params.reply_id) {
+        call('/api/inbox/seen', { id: params.reply_id }).then(function () { refresh(); });
+      }
+      var lead = res.lead || {};
+      var who = lead.name || lead.email || '';
+      var count = res.messages.length;
+      openModal({
+        title: (res.messages[0] || {}).subject || '(no subject)',
+        subtitle: (who ? who + ' - ' : '') + num(count) + ' message' + (count === 1 ? '' : 's') +
+          (res.mailbox ? ' - ' + res.mailbox : ''),
+        wide: true,
+        body: threadHtml(res),
+        footer: '<button class="btn ghost" data-close>Close</button>'
+      });
+    });
+  }
+
+  function threadHtml(res) {
+    var html = res.note ? '<div class="callout small">' + h(res.note) + '</div>' : '';
+    html += '<div class="thread">' + res.messages.map(function (m) {
+      var sent = m.kind === 'sent';
+      var meta = '<div class="thread-meta">' + (sent ? '<strong>Sent</strong>' : '<strong>Reply</strong>') +
+        ' &middot; ' + (sent ? 'you &rarr; ' + h(m.to || '') : h(m.from || '') + ' &rarr; you') +
+        ' &middot; ' + fmtWhen(m.ts) +
+        (m.mailbox ? ' &middot; ' + h(m.mailbox) : '') +
+        (!sent && m.class ? ' &middot; ' + h(m.class.replace('_', ' ')) : '') +
+        (sent && m.status && m.status !== 'sent' ? ' &middot; ' + h(m.status) : '') + '</div>';
+      return '<div class="thread-msg ' + (sent ? 'thread-sent' : 'thread-reply') + '">' + meta +
+        '<div class="thread-subject">' + h(m.subject || '(no subject)') + '</div>' +
+        '<div class="thread-body">' + h(m.body || m.snippet || '(no text)') + '</div>' +
+        (!sent && !m.full ? '<div class="small dim" style="margin-top:6px">Only the preview was ' +
+          'stored for this one.</div>' : '') +
+        '</div>';
+    }).join('') + '</div>';
+    return html;
   }
 
   // ---- automation
@@ -3456,6 +4185,9 @@
   function viewMailboxes(d) {
     var html = pageHead('Mailboxes', 'Send from your own inbox - no third-party sender in the middle.',
       '<button class="btn primary" data-act="new-box">Add mailbox</button>');
+    html += '<div class="card" id="deliver-card" style="margin-bottom:14px">' +
+      '<div class="small dim">Reading sender health...</div></div>';
+    setTimeout(loadDeliver, 20);
     html += '<div class="card" style="margin-bottom:14px" id="box-setup-card">' +
       '<div class="card-head"><h2>Bulk setup from a senders sheet</h2><div class="spacer"></div>' +
       '<span class="small dim">address, password, SMTP and IMAP in one CSV</span></div>' +
@@ -3652,6 +4384,16 @@
       (((s.oauth || {}).has_microsoft_client_secret) ? '<span class="badge green">saved</span>' : '') + '</label>' +
       '<input type="password" id="set-msecret" placeholder="leave blank to keep"></div></div></div>';
 
+    html += '<div class="card mt" id="logins-card"><div class="card-head"><div>' +
+      '<h2>Website logins</h2>' +
+      '<div class="card-sub">The operator signs in to these sites on its own. Passwords are encrypted ' +
+      'for this Windows account and never leave this computer.</div></div>' +
+      '<div class="spacer"></div><button class="btn sm primary" data-act="new-login">Add login</button></div>' +
+      '<div id="logins-list"><div class="small dim">Loading...</div></div>' +
+      '<div class="hint small dim" style="margin-top:8px">Ask the operator "log in to acme.com and open ' +
+      'the invoices page" - it uses the saved login, keeps the session, and tells you when a site asks ' +
+      'for a verification code.</div></div>';
+
     html += llmCard(d);
 
     html += mcpCard(d);
@@ -3715,9 +4457,106 @@
     return html;
   }
 
+  // ---- Website logins: encrypted credentials the operator can sign in with
+  function loadLogins() {
+    call('/api/logins').then(function (res) {
+      var box = $('#logins-list');
+      if (!box) return;
+      var rows = (res && res.logins) || [];
+      state.logins = rows;
+      if (!rows.length) {
+        box.innerHTML = '<div class="empty" style="padding:16px"><div class="small dim">No saved logins ' +
+          'yet. Add one and the operator can sign in by itself.</div></div>';
+        return;
+      }
+      box.innerHTML = '<div class="list">' + rows.map(function (l) {
+        var badge = l.last_used_ts
+          ? '<span class="badge ' + (l.last_ok ? 'green' : 'red') + '">' +
+            (l.last_ok ? 'last sign-in ok' : 'last sign-in failed') + '</span> '
+          : '';
+        return '<div class="list-item"><div class="avatar">' +
+          h((l.site || '?').slice(0, 2).toUpperCase()) + '</div>' +
+          '<div class="grow"><div><strong>' + h(l.site) + '</strong> ' + badge +
+          (l.has_password ? '' : '<span class="badge amber">no password saved</span>') + '</div>' +
+          '<div class="t-sub">' + h(l.username || '(no username)') +
+          (l.url ? ' - ' + h(l.url) : '') + '</div>' +
+          (l.last_note ? '<div class="small dim">' + h(l.last_note) + '</div>' : '') + '</div>' +
+          '<div class="nowrap">' +
+          '<button class="btn sm" data-login-test="' + l.id + '">Test login</button> ' +
+          '<button class="btn sm ghost" data-login-edit="' + l.id + '">Edit</button> ' +
+          '<button class="btn sm danger" data-login-del="' + l.id + '">Remove</button></div></div>';
+      }).join('') + '</div>';
+      $$('[data-login-test]').forEach(function (b) {
+        b.onclick = function () {
+          b.disabled = true;
+          b.textContent = 'Signing in...';
+          call('/api/logins/login', { id: Number(b.dataset.loginTest) }).then(function (r) {
+            if (r && r.ok && r.logged_in) toast('Signed in');
+            else toast((r && (r.note || r.error)) || 'Sign-in failed', 'err');
+            loadLogins();
+          });
+        };
+      });
+      $$('[data-login-edit]').forEach(function (b) {
+        b.onclick = function () { loginForm(Number(b.dataset.loginEdit)); };
+      });
+      $$('[data-login-del]').forEach(function (b) {
+        b.onclick = function () {
+          if (!confirm('Remove this saved login?')) return;
+          call('/api/logins/delete', { id: Number(b.dataset.loginDel) }).then(function (r) {
+            if (r.ok) { toast('Login removed'); loadLogins(); } else toast(r.error, 'err');
+          });
+        };
+      });
+    });
+  }
+
+  function loginForm(id) {
+    var row = (state.logins || []).filter(function (l) { return l.id === id; })[0] || {};
+    openModal({
+      title: id ? 'Edit login' : 'Add a website login',
+      subtitle: 'The operator fills these in for you. The password is encrypted for this Windows account.',
+      body: '<div class="row"><div class="grow field"><label>Site</label>' +
+        '<input type="text" id="lg-site" value="' + h(row.site || '') + '" placeholder="acme.com"></div>' +
+        '<div class="grow field"><label>Login page URL</label>' +
+        '<input type="text" id="lg-url" value="' + h(row.url || '') + '" placeholder="https://acme.com/login"></div></div>' +
+        '<div class="field"><label>Username or email</label>' +
+        '<input type="text" id="lg-user" value="' + h(row.username || '') + '" autocomplete="off"></div>' +
+        '<div class="field"><label>Password ' + (row.has_password ? '<span class="badge green">saved</span>' : '') + '</label>' +
+        '<input type="password" id="lg-pass" autocomplete="new-password" placeholder="' +
+        (row.has_password ? 'leave blank to keep' : '') + '"></div>' +
+        '<div class="field"><label>Note (optional)</label>' +
+        '<input type="text" id="lg-notes" value="' + h(row.notes || '') + '" placeholder="e.g. the invoice portal"></div>',
+      footer: '<button class="btn" data-close>Cancel</button>' +
+        '<button class="btn primary" id="lg-save">Save login</button>',
+      onMount: function (root) {
+        $('#lg-save', root).onclick = function () {
+          var body = {
+            id: id || 0,
+            site: $('#lg-site', root).value.trim(),
+            url: $('#lg-url', root).value.trim(),
+            username: $('#lg-user', root).value.trim(),
+            password: $('#lg-pass', root).value,
+            notes: $('#lg-notes', root).value.trim()
+          };
+          if (!body.site && !body.url) return toast('Add the site or its login page', 'err');
+          call('/api/logins/save', body).then(function (r) {
+            if (!r.ok) return toast(r.error, 'err');
+            toast('Login saved');
+            closeModal();
+            loadLogins();
+          });
+        };
+      }
+    });
+  }
+
   function wireSettings() {
     wireLlm();
     wireMcp();
+    var add = $('[data-act="new-login"]');
+    if (add) add.onclick = function () { loginForm(0); };
+    loadLogins();
   }
 
   // ------------------------------------------------------------------ actions
@@ -7229,7 +8068,8 @@
   var RA = { radar: null, offerId: Number(localStorage.getItem('ls-radar-offer') || 0) || 0,
              live: null, open: {}, poll: null, army: null, drafts: null, armyPoll: null,
              filter: 'all', tableLimit: 60,
-             brief: null, assistUrl: '', assisting: false, assistAt: 0, llm: null };
+             brief: null, assistUrl: '', assisting: false, assistAt: 0, llm: null,
+             inboxTab: 'replies', inboxMailbox: 0, deliver: null, director: null };
   var RA_ACTIONS = {};
 
   function raPct(v) { return Math.round((Number(v) || 0) * 100); }
@@ -8239,9 +9079,10 @@ function radarHuntHtml(r) {
   // ------------------------------------------------------------------ army: data
   function armyLoad(keepScroll) {
     var y = window.scrollY;
-    return Promise.all([call('/api/army/state'), call('/api/army/drafts?status=pending')]).then(function (res) {
+    return Promise.all([call('/api/army/state'), call('/api/army/drafts?status=pending'), call('/api/army/turn_all/status')]).then(function (res) {
       if (!res[0].ok) { toast(res[0].error || 'Agents did not load', 'err'); return; }
       RA.army = res[0];
+      RA.army.writeBatch = res[2];
       RA.drafts = res[1].ok ? res[1].drafts : [];
       if (state.view === 'army') {
         paintArmy();
@@ -8257,7 +9098,7 @@ function radarHuntHtml(r) {
       if (state.view !== 'army') { clearInterval(RA.armyPoll); return; }
       if (document.activeElement && /TEXTAREA|INPUT|SELECT/.test(document.activeElement.tagName)) return;
       armyLoad(true);
-    }, 45000);
+    }, 10000);
     return '<div id="army-root"><div class="empty"><p>Loading agents...</p></div></div>';
   }
 
@@ -8293,7 +9134,8 @@ function radarHuntHtml(r) {
     if (c.training) states.push(num(c.training) + ' learning');
     var html = pageHead('Agents', 'Each agent owns one mailbox and one offer. It works only its own leads and writes one personal email per company from what their website says.',
       '<button class="btn" data-ra="recruit">+ New agent</button>' +
-      '<button class="btn" data-ra="turn-all">Write for all</button>' +
+      '<button class="btn" data-ra="turn-all"' + (A.writeBatch && A.writeBatch.running ? ' disabled' : '') + '>Write for all</button>' +
+      '<button class="btn" data-ra="draft-refresh">Refresh drafts</button>' +
       '<button class="btn ghost" data-ra="pause-all">Pause all</button>' +
       '<button class="btn ghost" data-ra="resume-all">Resume all</button>');
     if (!A.mailboxes.length) {
@@ -8303,6 +9145,9 @@ function radarHuntHtml(r) {
     if (!A.offers.length) {
       html += '<div class="callout"><strong>No offer yet.</strong> <a href="#radar">Paste one on the Radar</a> - agents sell offers.</div>';
     }
+    html += '<div class="card" id="desk-card" style="margin-bottom:14px">' +
+      '<div class="small dim">Reading the desks...</div></div>';
+    setTimeout(loadDesks, 20);
     html += '<div class="grid cols-4">' +
       '<div class="card tight kpi"><div class="label">Agents</div><div class="value">' + num(working) + '</div>' +
       '<div class="delta">' + (states.length ? states.join(' · ') : 'all working') + '</div></div>' +
@@ -8457,14 +9302,20 @@ function radarHuntHtml(r) {
   }
 
   function armyDraftsHtml(A) {
+    var batch = A.writeBatch || {};
+    var progress = batch.checked == null ? '' :
+      '<div class="callout mt">' + (batch.running ? 'Qualifying leads · ' : 'Batch results · ') +
+      num(batch.checked) + ' checked · ' + num(batch.drafted) + ' drafted · ' +
+      num(batch.held) + ' held for review' + (batch.error ? ' · ' + h(batch.error) : '') + '</div>';
     var list = RA.drafts || [];
+    var rejectAll = '<button class="btn sm" data-ra="reject-all">Reject all drafts</button>';
     if (!list.length) {
-      return (A.settings.review_first && A.soldiers.length) ? '<div class="callout mt" style="margin-top:14px">No drafts waiting. ' +
-        'Press <b>Write next</b> on an agent (or <b>Write for all</b>) - it picks the best company in its own leads and writes to it.</div>' : '';
+      return progress + ((A.settings.review_first && A.soldiers.length) ? '<div class="callout mt" style="margin-top:14px">No drafts waiting. ' +
+        'Press <b>Write next</b> on an agent (or <b>Write for all</b>) - it picks the best company in its own leads and writes to it. ' + rejectAll + '</div>' : rejectAll);
     }
-    return '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Drafts to review</h2>' +
+    return progress + '<div class="card mt" style="margin-top:14px"><div class="card-head"><h2>Drafts to review</h2>' +
       '<span class="small dim">&nbsp;' + num(list.length) + ' drafts · approved ones go out inside the sending window, one gap at a time</span>' +
-      '<div class="spacer"></div><button class="btn sm" data-ra="approve-all">Approve all</button></div>' +
+      '<div class="spacer"></div><button class="btn sm" data-ra="approve-all">Approve all</button>' + rejectAll + '</div>' +
       list.map(function (d) {
         return '<div class="list-item" style="align-items:flex-start;border-top:1px solid var(--line);padding:12px 0">' +
           '<div class="grow"><div><strong>' + h(d.company || d.domain || d.to_email) + '</strong> ' +
@@ -8743,12 +9594,15 @@ function radarHuntHtml(r) {
       armyAfter(res);
     });
   };
-  RA_ACTIONS['turn-all'] = function (b) {
-    b.disabled = true; b.textContent = 'Writing...';
+  RA_ACTIONS['draft-refresh'] = function () { armyLoad(true); };
+  RA_ACTIONS['turn-all'] = function (button) {
+    button.disabled = true;
     call('/api/army/turn_all', {}).then(function (res) {
-      var errs = (res.results || []).filter(function (r) { return !r.ok; });
-      toast((res.drafted || 0) + ' drafted, ' + (res.sent || 0) + ' sent' + (errs.length ? ' · ' + errs[0].error : ''), errs.length && !res.drafted && !res.sent ? 'err' : '');
-      armyLoad(true);
+      if (!res.ok) toast(res.error || 'Could not qualify leads', 'err');
+      return armyLoad(true);
+    }).catch(function () {
+      button.disabled = false;
+      toast('Could not reach LeadStudio', 'err');
     });
   };
   RA_ACTIONS['sort-replies-inbox'] = function () {
@@ -8775,6 +9629,13 @@ function radarHuntHtml(r) {
     draftEdits(id).then(function () { return call('/api/army/draft/approve', { ids: [id] }); }).then(function (res) {
       armyAfter(res, 'Queued - it goes out in the sending window');
     });
+  };
+  RA_ACTIONS['reject-all'] = function (button) {
+    if (!window.confirm('Reject all unsent drafts, including approved drafts and drafts held for evidence?')) return;
+    button.disabled = true;
+    call('/api/army/draft/reject-all', {}).then(function (res) {
+      armyAfter(res, 'Rejected ' + (res.rejected || 0) + ' drafts');
+    }).finally(function () { button.disabled = false; });
   };
   RA_ACTIONS['approve-all'] = function () {
     var ids = (RA.drafts || []).map(function (d) { return d.id; });
@@ -9020,6 +9881,282 @@ function radarHuntHtml(r) {
     if (v !== state.view) go(v);
   });
 
+  // ---- desks: sender health, the reply desk and the director
+  function fmtRate(v) {
+    return (Math.round((Number(v) || 0) * 1000) / 10).toFixed(1) + '%';
+  }
+
+  function loadDeliver() {
+    call('/api/deliver/state?limit=25').then(function (r) {
+      var box = $('#deliver-card');
+      if (!box) return;
+      RA.deliver = r;
+      box.innerHTML = renderDeliver(r);
+    });
+  }
+
+  function renderDeliver(r) {
+    if (!r || !r.ok) {
+      return '<div class="small dim">' + h((r || {}).error || 'Could not read sender health.') + '</div>';
+    }
+    var head = '<div class="card-head"><h2>Sender health</h2><div class="spacer"></div>' +
+      '<span class="small dim">' + num(r.sends_today) + ' of ' + num(r.cap_today) + ' today, ' +
+      num(r.active) + ' sending</span>' +
+      ' <button class="btn sm" data-act="deliver-refresh">Recheck now</button>' +
+      ' <button class="btn sm ghost" data-act="deliver-restore">Bring rested back</button></div>';
+    var warn = '';
+    if (r.held) {
+      warn += '<div class="callout small" style="margin:10px 0"><strong>' + num(r.held) +
+        ' domain(s) on hold.</strong> Their bounce rate crossed the line in the last day, so no ' +
+        'sender writes from them until it recovers.</div>';
+    }
+    if (r.resting) {
+      warn += '<div class="callout small" style="margin:10px 0"><strong>' + num(r.resting) +
+        ' mailbox(es) resting.</strong> They come back by themselves after two clean weeks, or ' +
+        'with the button above once the cause is fixed.</div>';
+    }
+    var rows = (r.domains || []).filter(function (d) { return Number(d.sends) > 0; }).slice(0, 14);
+    var table = rows.length
+      ? '<div style="overflow:auto"><table class="table small"><thead><tr><th>Domain</th>' +
+        '<th>Sends</th><th>Bounces</th><th>Rate</th><th>State</th></tr></thead><tbody>' +
+        rows.map(function (d) {
+          var tone = d.state === 'hold' ? 'red' : (Number(d.rate) >= 0.03 ? 'amber' : 'green');
+          return '<tr><td>' + h(d.domain) + '</td><td>' + num(d.sends) + '</td><td>' +
+            num(d.bounces) + '</td><td><span class="badge ' + tone + '">' + fmtRate(d.rate) +
+            '</span></td><td>' + h(d.state || 'ok') + '</td></tr>';
+        }).join('') + '</tbody></table></div>'
+      : '<div class="small dim">No sends in the window yet.</div>';
+    var warm = r.warmup || {};
+    return head + warn + '<div class="small dim" style="margin-bottom:8px">Warmup: ' +
+      num(warm.new || 0) + ' new (5 a day), ' + num(warm.ramping || 0) + ' ramping (7 a day), ' +
+      'the rest at their own limit up to 10.</div>' + table;
+  }
+
+  function loadDesk() {
+    var card = $('#inbox-card');
+    if (!card) return;
+    card.innerHTML = '<div class="small dim">Reading the reply desk...</div>';
+    call('/api/replydesk/state?limit=60').then(function (r) {
+      var box = $('#inbox-card');
+      if (!box) return;
+      box.innerHTML = renderDesk(r);
+      wireDesk();
+    });
+  }
+
+  function deskIntent(q) {
+    var map = { interested: 'green', question: 'blue', objection: 'amber', not_now: 'grey',
+                referral: 'violet', unsubscribe: 'red', auto_reply: 'grey', wrong_person: 'grey' };
+    var intent = q.intent || 'unread';
+    return '<span class="badge ' + (map[intent] || 'grey') + '">' +
+      h(String(intent).replace(/_/g, ' ')) + '</span>';
+  }
+
+  function renderDesk(r) {
+    if (!r || !r.ok) {
+      return '<div class="small dim">' + h((r || {}).error || 'Could not read the reply desk.') + '</div>';
+    }
+    var auto = (r.settings || {}).auto_send;
+    var head = '<div class="card-head"><h2>Reply desk</h2><div class="spacer"></div>' +
+      '<span class="badge ' + (auto ? 'amber' : 'grey') + '">' +
+      (auto ? 'auto-send on' : 'you approve every send') + '</span>' +
+      ' <button class="btn sm ghost" data-act="desk-refresh">Refresh</button></div>' +
+      '<div class="small dim" style="margin:6px 0 12px">Every reply is read once, sorted by what ' +
+      'the person wants, and answered inside its own thread. Only a person sends unless ' +
+      'auto-send is switched on.</div>';
+    var drafts = {};
+    (r.drafts || []).forEach(function (d) { drafts[d.id] = d; });
+    var rows = r.queue || [];
+    if (!rows.length) {
+      return head + '<div class="empty"><div class="big">Nothing waiting</div><p>Replies that ask ' +
+        'a question or want something land here with a draft answer.</p></div>';
+    }
+    return head + '<div class="list">' + rows.map(function (q) {
+      var d = drafts[q.draft_id];
+      var asked = [];
+      if (q.wants_video) asked.push('wants the video');
+      if (q.wants_meeting) asked.push('wants a call');
+      if (q.objection) asked.push('objection: ' + q.objection);
+      return '<div class="list-item" style="align-items:flex-start"><div class="avatar">' +
+        h((q.from_email || '?').slice(0, 2).toUpperCase()) + '</div>' +
+        '<div class="grow"><div><strong>' + h(q.subject || '(no subject)') + '</strong> ' +
+        deskIntent(q) + (q.mailbox_name ? ' <span class="badge grey">' + h(q.mailbox_name) + '</span>' : '') +
+        '</div><div class="t-sub">' + h(q.from_email) + (q.company ? ' &middot; ' + h(q.company) : '') +
+        (q.title ? ' &middot; ' + h(q.title) : '') + ' &middot; ' + fmtWhen(q.received_ts) + '</div>' +
+        (q.snippet ? '<div class="small muted" style="margin-top:4px">' + h(q.snippet) + '</div>' : '') +
+        (asked.length ? '<div class="small dim" style="margin-top:4px">' + h(asked.join(' - ')) + '</div>' : '') +
+        (d ? '<div style="margin-top:10px"><input type="text" id="desk-subj-' + d.id + '" value="' +
+             h(d.subject || '') + '" style="width:100%;margin-bottom:6px">' +
+             '<textarea id="desk-body-' + d.id + '" rows="7" style="width:100%">' + h(d.body || '') +
+             '</textarea><div class="small dim" style="margin-top:4px">written by ' +
+             h(d.writer || 'the writer') + '</div></div>' : '') +
+        '</div><div class="nowrap">' +
+        '<button class="btn sm ghost" data-desk-open="' + q.id + '">Thread</button> ' +
+        (d ? '<button class="btn sm" data-desk-save="' + d.id + '">Save</button> ' +
+             '<button class="btn sm primary" data-desk-send="' + d.id + '">Send</button> ' +
+             '<button class="btn sm ghost" data-desk-reject="' + d.id + '">Drop</button>'
+           : '<button class="btn sm primary" data-desk-reply="' + q.id + '">Draft answer</button>') +
+        '</div></div>';
+    }).join('') + '</div>';
+  }
+
+  function deskSave(id, say, then) {
+    var subj = $('#desk-subj-' + id);
+    var body = $('#desk-body-' + id);
+    var payload = { draft_id: id };
+    if (subj) payload.subject = subj.value;
+    if (body) payload.body = body.value;
+    call('/api/replydesk/update', payload).then(function (r) {
+      if (!r.ok) { toast(r.error || 'Could not save', 'err'); return; }
+      if (say) toast('Saved');
+      if (then) then();
+    });
+  }
+
+  function wireDesk() {
+    $$('[data-desk-open]').forEach(function (b) {
+      b.onclick = function () { openThread({ reply_id: Number(b.dataset.deskOpen) }); };
+    });
+    $$('[data-desk-reply]').forEach(function (b) {
+      b.onclick = function () {
+        b.disabled = true;
+        b.textContent = 'Writing...';
+        call('/api/replydesk/draft', { reply_id: Number(b.dataset.deskReply) }).then(function (r) {
+          if (!r.ok) toast(r.error || 'The writer did not answer', 'err');
+          loadDesk();
+        });
+      };
+    });
+    $$('[data-desk-save]').forEach(function (b) {
+      b.onclick = function () { deskSave(Number(b.dataset.deskSave), true); };
+    });
+    $$('[data-desk-send]').forEach(function (b) {
+      b.onclick = function () {
+        var id = Number(b.dataset.deskSend);
+        if (!confirm('Send this answer now?')) return;
+        b.disabled = true;
+        deskSave(id, false, function () {
+          call('/api/replydesk/send', { draft_id: id }).then(function (r) {
+            if (!r.ok) { toast(r.error || 'Send failed', 'err'); b.disabled = false; return; }
+            toast('Answer sent');
+            loadDesk();
+            refresh();
+          });
+        });
+      };
+    });
+    $$('[data-desk-reject]').forEach(function (b) {
+      b.onclick = function () {
+        call('/api/replydesk/reject', { draft_id: Number(b.dataset.deskReject) }).then(function () {
+          loadDesk();
+        });
+      };
+    });
+  }
+
+  var DESK_TASKS = {
+    master: 'Read the numbers and say which desk should act next and why.',
+    prospector: 'Find where an offer has leads but no campaign, or a campaign with too few leads, ' +
+      'and name the job or filter that closes each gap.',
+    qa: 'Audit the drafts waiting for approval and name the specific defect in each bad one.',
+    reply_desk: 'List the replies waiting for an answer, what each person asked for, and what the ' +
+      'answer must contain.',
+    optimizer: 'Compare the sequences, angles, titles and industries on reply rate, and name what ' +
+      'to switch off and what to try next.',
+    deliverability: 'Say which sending domains and mailboxes must rest today, and which are safe ' +
+      'to send from.',
+    reporter: 'Write the daily report in five short lines.'
+  };
+
+  function loadDesks() {
+    call('/api/director/state').then(function (r) {
+      var box = $('#desk-card');
+      if (!box) return;
+      RA.director = r;
+      box.innerHTML = renderDesks(r);
+    });
+  }
+
+  function renderDesks(r) {
+    if (!r || !r.ok) {
+      return '<div class="small dim">' + h((r || {}).error || 'The desks are not answering.') + '</div>';
+    }
+    var b = r.budget || {};
+    var digest = r.digest || null;
+    var head = '<div class="card-head"><h2>Desks</h2><div class="spacer"></div>' +
+      '<span class="small dim">' + num(b.runs_today) + ' of ' + num(b.daily_runs) + ' runs today, ' +
+      num(b.ai_left) + ' writer calls left</span>' +
+      ' <button class="btn sm ghost" data-act="desks-digest">Write the digest</button>' +
+      ' <button class="btn sm ghost" data-act="desks-optimize">Optimize</button></div>';
+    var roles = (r.roles || []).map(function (x) {
+      return '<button class="chip" data-act="desks-run" data-role="' + h(x.role) + '">' +
+        h(x.label) + '</button>';
+    }).join(' ');
+    var body = digest && digest.body
+      ? '<pre class="mono small" style="white-space:pre-wrap;margin:10px 0 0">' + h(digest.body) + '</pre>'
+      : '<div class="small dim" style="margin-top:8px">No digest yet. One is written every morning ' +
+        'after the hour set in Settings.</div>';
+    return head + '<div class="row" style="flex-wrap:wrap;gap:6px;margin:8px 0 0">' + roles +
+      '</div>' + body;
+  }
+
+  actions['deliver-refresh'] = function (el) {
+    el.disabled = true;
+    call('/api/deliver/refresh', {}).then(function (r) {
+      if (!r.ok) toast(r.error || 'Could not recheck', 'err');
+      else toast('Held ' + num((r.hold || []).length) + ', resting ' + num((r.rest || []).length));
+      loadDeliver();
+      refresh();
+    });
+  };
+  actions['deliver-restore'] = function (el) {
+    el.disabled = true;
+    call('/api/deliver/restore', {}).then(function (r) {
+      if (!r.ok) toast(r.error || 'Failed', 'err');
+      else toast(num((r.restored || []).length) + ' mailbox(es) back');
+      loadDeliver();
+      refresh();
+    });
+  };
+  actions['desk-refresh'] = function () { loadDesk(); };
+  actions['desks-run'] = function (el) {
+    var role = el.dataset.role || 'master';
+    var label = el.textContent;
+    el.disabled = true;
+    el.textContent = label + '...';
+    call('/api/director/run', { role: role, task: DESK_TASKS[role] || DESK_TASKS.master })
+      .then(function (r) {
+        el.disabled = false;
+        el.textContent = label;
+        if (!r.ok) { toast(r.error || 'That desk could not run', 'err'); return; }
+        openModal({ title: label, wide: true,
+          body: '<pre class="mono small" style="white-space:pre-wrap;max-height:60vh;overflow:auto">' +
+            h(r.answer || '(no answer)') + '</pre>' });
+        loadDesks();
+      });
+  };
+  actions['desks-digest'] = function (el) {
+    el.disabled = true;
+    call('/api/director/digest', {}).then(function (r) {
+      el.disabled = false;
+      if (!r.ok) { toast(r.error || 'No digest', 'err'); return; }
+      openModal({ title: 'Daily digest',
+        body: '<pre class="mono small" style="white-space:pre-wrap">' + h(r.body || '') + '</pre>' });
+      loadDesks();
+    });
+  };
+  actions['desks-optimize'] = function (el) {
+    el.disabled = true;
+    call('/api/director/optimizer', {}).then(function (r) {
+      el.disabled = false;
+      if (!r.ok) { toast(r.error || 'No result', 'err'); return; }
+      openModal({ title: 'Optimizer',
+        body: '<pre class="mono small" style="white-space:pre-wrap;max-height:60vh;overflow:auto">' +
+          h(r.note || '(nothing to compare yet)') + '</pre>' });
+      loadDesks();
+    });
+  };
+
   var initial = (location.hash || '').replace('#', '');
   if (VIEWS.indexOf(initial) >= 0) state.view = initial;
   paintTheme();
@@ -9031,5 +10168,10 @@ function radarHuntHtml(r) {
     call('/api/find/status').then(function (r) { state.find.db = r; render(); });
   }
   if (state.view === 'find') loadFindOffers();
-  setInterval(function () { if ($('#view') && state.view === 'dashboard') refresh(); }, 30000);
+  setInterval(function () {
+    if (!$('#view') || state.view !== 'dashboard' || state.goalsBusy) return;
+    var el = document.activeElement;             // never wipe a half-written message
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && $('#view').contains(el)) return;
+    refresh();
+  }, 30000);
 })();

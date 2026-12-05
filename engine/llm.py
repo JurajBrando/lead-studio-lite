@@ -26,6 +26,8 @@ PRESETS = {
                "model": "llama3.1", "kind": "openai"},
     "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                    "model": "", "kind": "openai"},
+    "nvidia": {"label": "NVIDIA NIM", "base_url": "https://integrate.api.nvidia.com/v1",
+               "model": "nvidia/nemotron-3.5-bolt-e4b", "kind": "openai"},
     "custom": {"label": "Custom / self-hosted", "base_url": "", "model": "", "kind": "openai"},
 }
 
@@ -190,7 +192,7 @@ def _mark(provider, ok):
 
 
 def chat(messages, provider_id=None, max_tokens=600, temperature=0.3, system=None,
-         pool=True, max_tries=6):
+         pool=True, max_tries=6, timeout=90):
     """Send a chat completion to the chosen provider and return the text.
 
     With several providers on the same base URL, the request walks the pool until one
@@ -212,7 +214,7 @@ def chat(messages, provider_id=None, max_tokens=600, temperature=0.3, system=Non
     failure = None
     for candidate in candidates[:max(1, int(max_tries))]:
         try:
-            text = _chat_once(candidate, messages, max_tokens, temperature, system)
+            text = _chat_once(candidate, messages, max_tokens, temperature, system, timeout)
         except (LLMError, net.NetError) as exc:
             failure = exc
             _mark(candidate, False)
@@ -236,7 +238,7 @@ def _describe(exc):
     return str(exc)
 
 
-def _chat_once(provider, messages, max_tokens, temperature, system):
+def _chat_once(provider, messages, max_tokens, temperature, system, timeout=90):
     key = str(provider.get("api_key") or "").strip()
     base = str(provider.get("base_url") or "").rstrip("/")
     model = provider.get("model") or ""
@@ -250,7 +252,7 @@ def _chat_once(provider, messages, max_tokens, temperature, system):
         if system:
             payload["system"] = system
         data = _post(base + "/messages", payload,
-                     {"x-api-key": key, "anthropic-version": "2023-06-01"})
+                     {"x-api-key": key, "anthropic-version": "2023-06-01"}, timeout=timeout)
         blocks = data.get("content") or []
         text_value = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
         if not text_value:
@@ -261,10 +263,17 @@ def _chat_once(provider, messages, max_tokens, temperature, system):
                "messages": ([{"role": "system", "content": system}] if system else [])
                + [{"role": m["role"], "content": m["content"]} for m in messages]}
     headers = {"Authorization": "Bearer " + key} if key else {}
-    data = _post(base + "/chat/completions", payload, headers)
+    data = _post(base + "/chat/completions", payload, headers, timeout=timeout)
     try:
-        return (data["choices"][0]["message"]["content"] or "").strip()
-    except (KeyError, IndexError, TypeError):
+        message = data["choices"][0]["message"]
+        text_value = (message.get("content") or "").strip()
+        if not text_value:
+            # A few reasoning models put the only text in this field.
+            text_value = (message.get("reasoning_content") or "").strip()
+        if not text_value:
+            raise LLMError("The provider answered, but without text content.")
+        return text_value
+    except (KeyError, IndexError, TypeError, AttributeError):
         raise LLMError("The provider answered, but not in the OpenAI chat format.")
 
 

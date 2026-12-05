@@ -15,11 +15,24 @@ def refill(path, offer_id, batch=128):
     columns = ("email", "domain", "company", "first_name", "last_name", "title", "country",
                "city", "industry", "company_size", "description", "technologies", "website")
     cursor = int(db.scalar("SELECT value FROM app_kv WHERE key=?", (cursor_key,), -1))
+    wrapped = False
     with duckdb.connect(path, read_only=True) as source:
+        top = source.execute("SELECT COALESCE(max(rowid), -1) FROM leads WHERE offer_id=?",
+                             (str(offer_id),)).fetchone()[0]
+        # A cursor saved against an older copy of the database can sit past the last row.
+        # Start over instead of returning an empty batch forever.
+        if top is None or cursor >= int(top):
+            cursor, wrapped = -1, True
         rows = source.execute(
             "SELECT rowid, " + ", ".join(columns) + ", why, blockers, source_file FROM leads "
             "WHERE offer_id=? AND rowid>? ORDER BY rowid LIMIT ?", (str(offer_id), cursor, batch)
         ).fetchall()
+        if not rows and cursor > -1:
+            cursor, wrapped = -1, True
+            rows = source.execute(
+                "SELECT rowid, " + ", ".join(columns) + ", why, blockers, source_file FROM leads "
+                "WHERE offer_id=? AND rowid>? ORDER BY rowid LIMIT ?", (str(offer_id), cursor, batch)
+            ).fetchall()
 
     def stage(conn):
         for rid, *values in rows:
@@ -43,9 +56,14 @@ def refill(path, offer_id, batch=128):
                          "(offer_id,lead_id,domain,company,email,why,profile) VALUES (?,?,?,?,?,?,?)",
                          (offer_id,lead["id"],domain,contact["company"],email,why or "",json.dumps(profile)))
         if rows:
-            conn.execute("INSERT INTO app_kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
-                         "value=CAST(max(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",
-                         (cursor_key,str(rows[-1][0])))
+            last = str(rows[-1][0])
+            if wrapped:
+                conn.execute("INSERT INTO app_kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE "
+                             "SET value=excluded.value", (cursor_key, last))
+            else:
+                conn.execute("INSERT INTO app_kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
+                             "value=CAST(max(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",
+                             (cursor_key, last))
     db.transaction(stage)
     return len(rows)
 

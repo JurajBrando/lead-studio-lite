@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from engine import army, config, db, hunt, llm, mail, offers, radar, server, verify  # noqa: E402
+from engine import army, config, db, deliver, hunt, llm, mail, offers, radar, server, verify  # noqa: E402
 
 assert not config.DB_PATH.startswith(os.path.join(ROOT, "data")), "tests must never touch the real database"
 
@@ -129,8 +129,13 @@ class RadarArmyTests(unittest.TestCase):
             prompt = chat.call_args[0][0][0]["content"]
             self.assertIn("Glow Skincare", prompt)                  # it read the company's profile
         draft = db.one("SELECT * FROM army_drafts WHERE id=?", (res["drafted"],))
-        self.assertIn("https://hyros.example/aff", draft["body"])
-        with mock.patch.object(mail, "smtp_send", return_value=(True, "<m1@test>")):
+        # The first email carries no affiliate link; the opt-out line is always there.
+        self.assertNotIn("https://hyros.example/aff", draft["body"])
+        self.assertIn("Unsubscribe:", draft["body"])
+        checked = {"address": draft["to_email"], "status": "valid", "detail": "ok",
+                   "mx": ["mx.test"], "cached": True}
+        with mock.patch.object(mail, "smtp_send", return_value=(True, "<m1@test>")), \
+                mock.patch.object(deliver, "check_address", return_value=checked):
             sent = army.send_draft(draft["id"])
         self.assertTrue(sent["ok"], sent)
         return sid, draft

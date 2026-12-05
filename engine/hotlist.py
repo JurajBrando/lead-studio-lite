@@ -53,8 +53,8 @@ KINDS = {
         "your internal processes documented for the new people?"),
     "hiring": (
         "WARM", "a new opening was posted (since the earlier crawl)",
-        "Hi {first}, I saw {company} is hiring. Is the team growing because of new client work, and "
-        "are your internal processes documented for the new people?"),
+        "Hi {first}, I saw the {tool} opening at {company}. Will that team need external specialists "
+        "to produce or evaluate training data?"),
 }
 GENERIC = ("WARM", "{tool} appeared on the site (since {when})",
            "Hi {first}, I noticed {domain} changed recently - {tool}. Is that change part of a "
@@ -66,7 +66,7 @@ OFFER_HINTS = {
     "added_ad_channel": ("hyros", "tracking", "paid ads"),
     "agency_started_own_ads": ("highlevel", "agency", "automation"),
     "now_hiring": ("highlevel", "agency", "automation"),
-    "hiring": ("highlevel", "agency", "automation"),
+    "hiring": ("micro1",),
     "dropped_booking_software": ("dermis", "booking", "dental", "patient"),
     "new_lookalike_domain": ("redpoints", "brand", "protection"),
     "added_ops_tooling": ("highlevel", "automation", "ops"),
@@ -158,6 +158,11 @@ def build(days=2, limit=500, write_csv=True):
     skipped = 0
     for signal in signals:
         kind = str(signal.get("kind") or "")
+        if kind == "hiring" and not any(term in (signal.get("title") or "").lower()
+                                        for term in ("machine learning", "artificial intelligence",
+                                                     "training data", "data annotat", "llm", "ai engineer")):
+            skipped += 1
+            continue
         if kind not in KINDS:
             skipped += 1                      # mx_missing and the like are not a buying signal
             continue

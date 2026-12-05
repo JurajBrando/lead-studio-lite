@@ -14,10 +14,11 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import ads, brands, chat, connectors, crawl, daily, demo, dorks, domain_sources, hf_data, hotlist, hyros_air, importer, llm, mail, manyreach_api, match, mcp_client, metricool, net, oauth, offers, osint, osm, pipeline, progress, scheduler, site_read, tasks, treg, upgrades, verify, video
+from . import ads, brands, chat, connectors, crawl, daily, demo, dorks, domain_sources, hf_data, hotlist, hyros_air, importer, llm, mail, manyreach_api, match, mcp_client, metricool, net, oauth, offers, operator, osint, osm, pipeline, progress, scheduler, site_read, tasks, treg, upgrades, verify, video, vault, webbrowse
 from . import window
 from . import army, hunt, radar, rail
-from . import (artifacts, config, db, dnsniffer, domain_clean, find_flow, finder, instance, lead_clean,
+from . import deliver, director, replydesk
+from . import (artifacts, cc_index, config, db, dnsniffer, domain_clean, find_flow, finder, instance, lead_clean,
                leadscm, live_list, mailboxes, picker, radar_brief)
 from .jobs import cc as cc_job
 from .jobs.base import Context, Job
@@ -219,7 +220,45 @@ def r_state():
                        for row in db.rows("SELECT id, name FROM offers WHERE active=1 ORDER BY id")],
             "mcp": mcp_client.status_all(),
             "manyreach": manyreach_api.status(),
-            "oauth": oauth.status()}
+            "oauth": oauth.status(),
+            "deliver": _deliver_brief(),
+            "desks": {"reply_waiting": _reply_waiting(),
+                      "digest": (director.notes("digest", 1) or [None])[0]}}
+
+
+def _deliver_brief():
+    """The dashboard part of deliverability: counts from two cheap queries.
+
+    It used to call deliver.state(0), which is not a cheap call: it walks every mailbox
+    and can trigger a full health refresh. The dashboard refreshes every thirty seconds,
+    so this reads the stored health instead and never recomputes.
+    """
+    try:
+        states = {row["domain"]: row["state"] for row in
+                  db.rows("SELECT domain, state FROM sender_health")}
+        mailboxes = db.rows("SELECT from_email, active, daily_limit, created_ts, warmup_start_ts, "
+                            "health_state, paused_until FROM mailboxes WHERE active=1")
+        used = {row["mailbox_id"]: int(row["n"] or 0) for row in db.rows(
+            "SELECT mailbox_id, COUNT(*) AS n FROM sends WHERE status='sent' AND sent_ts>=? "
+            "GROUP BY mailbox_id", (deliver._day_start(),))}
+        cap_today = 0
+        for box in mailboxes:
+            if box.get("health_state") == "resting" or int(box.get("paused_until") or 0) > time.time():
+                continue
+            cap_today += deliver._cap(box, states.get(deliver.sender_domain(box), "ok"))
+        return {"held": sum(1 for value in states.values() if value == "hold"),
+                "throttled": sum(1 for value in states.values() if value == "throttle"),
+                "resting": int(db.scalar("SELECT COUNT(*) FROM mailboxes WHERE health_state='resting'") or 0),
+                "sends_today": sum(used.values()), "cap_today": cap_today}
+    except Exception:                              # noqa: BLE001 - never break the dashboard
+        return {"held": 0, "resting": 0}
+
+
+def _reply_waiting():
+    try:
+        return int(db.scalar("SELECT COUNT(*) FROM reply_drafts WHERE status='pending'") or 0)
+    except Exception:                              # noqa: BLE001
+        return 0
 
 
 def _automation_counts():
@@ -1051,7 +1090,7 @@ def r_box_save(p):
         "imap_host", "imap_user", "signature")}
     data["smtp_port"] = int(p.get("smtp_port") or 587)
     data["imap_port"] = int(p.get("imap_port") or 993)
-    data["daily_limit"] = max(1, min(500, int(p.get("daily_limit") or 30)))
+    data["daily_limit"] = max(5, min(10, int(p.get("daily_limit") or 5)))
     data["active"] = 1 if p.get("active", True) else 0
     for field, key in (("smtp_pass", "smtp_pass"), ("imap_pass", "imap_pass")):
         if p.get(key):
@@ -1166,6 +1205,147 @@ def r_inbox(q):
         "SELECT COALESCE(NULLIF(class,''),'unsorted') AS c, COUNT(*) AS n FROM replies GROUP BY c")}
     return {"ok": True, "replies": rows, "mailboxes": boxes, "orphans": orphans,
             "unread": db.scalar("SELECT COUNT(*) FROM replies WHERE seen=0"), "classes": classes}
+
+
+def r_sends(q):
+    """Every email sent, across every mailbox - the sent half of the unified inbox."""
+    day_start = int(time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)))
+    where, args = [], []
+    mailbox = int(q.get("mailbox_id") or 0)
+    if mailbox:
+        where.append("s.mailbox_id=?")
+        args.append(mailbox)
+    status = (q.get("status") or "").strip()
+    if status:
+        where.append("s.status=?")
+        args.append(status)
+    needle = (q.get("q") or "").strip()
+    if needle:
+        where.append("(s.to_email LIKE ? OR s.subject LIKE ? OR l.company LIKE ?)")
+        args.extend(["%" + needle + "%"] * 3)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    rows = db.rows(
+        "SELECT s.id, s.lead_id, s.mailbox_id, s.to_email, s.subject, s.status, s.sent_ts, "
+        "s.opens, s.clicks, s.opened_ts, s.clicked_ts, s.error, s.step_id, "
+        "l.company, l.status AS lead_status, m.name AS mailbox_name, "
+        "m.from_email AS mailbox_email FROM sends s "
+        "LEFT JOIN leads l ON l.id=s.lead_id LEFT JOIN mailboxes m ON m.id=s.mailbox_id" +
+        clause + " ORDER BY s.sent_ts DESC, s.id DESC LIMIT ?",
+        tuple(args) + (min(500, int(q.get("limit") or 200)),))
+    boxes = db.rows(
+        "SELECT m.id, m.name, m.from_email, COUNT(s.id) AS total, "
+        "COALESCE(SUM(CASE WHEN s.status='sent' AND s.sent_ts>=? THEN 1 ELSE 0 END), 0) AS today "
+        "FROM mailboxes m LEFT JOIN sends s ON s.mailbox_id=m.id "
+        "GROUP BY m.id ORDER BY m.name", (day_start,))
+    statuses = {row["s"]: row["n"] for row in db.rows(
+        "SELECT COALESCE(NULLIF(status,''),'sent') AS s, COUNT(*) AS n FROM sends GROUP BY s")}
+    return {"ok": True, "sends": rows, "mailboxes": boxes, "statuses": statuses,
+            "total": db.scalar("SELECT COUNT(*) FROM sends"),
+            "today": db.scalar("SELECT COUNT(*) FROM sends WHERE status='sent' AND sent_ts>=?",
+                               (day_start,))}
+
+
+def r_thread(q):
+    """One conversation, oldest first: what we sent, then what came back.
+
+    The reply's own text is not stored by the sync (only a preview), so the first time a
+    thread is opened the message is read from IMAP by Message-ID and cached in reply_bodies.
+    """
+    rid = int(q.get("reply_id") or 0)
+    sid = int(q.get("send_id") or 0)
+    reply = send = None
+    if rid:
+        reply = db.one(
+            "SELECT r.*, l.company, l.first_name, l.last_name, l.email AS lead_email, "
+            "l.status AS lead_status, m.name AS mailbox_name, m.from_email AS mailbox_email "
+            "FROM replies r LEFT JOIN leads l ON l.id=r.lead_id "
+            "LEFT JOIN mailboxes m ON m.id=r.mailbox_id WHERE r.id=?", (rid,))
+    if sid:
+        send = db.one(
+            "SELECT s.*, l.company, l.first_name, l.last_name, l.email AS lead_email, "
+            "l.status AS lead_status, m.name AS mailbox_name, m.from_email AS mailbox_email "
+            "FROM sends s LEFT JOIN leads l ON l.id=s.lead_id "
+            "LEFT JOIN mailboxes m ON m.id=s.mailbox_id WHERE s.id=?", (sid,))
+    focus = reply or send
+    if not focus:
+        return {"ok": False, "error": "That message is no longer in the workspace."}
+    lead_id = int(focus.get("lead_id") or 0)
+    address = str((reply or {}).get("from_email") or (send or {}).get("to_email") or "").lower()
+    if lead_id:
+        sends = db.rows(
+            "SELECT s.*, m.from_email AS mailbox_email, m.name AS mailbox_name FROM sends s "
+            "LEFT JOIN mailboxes m ON m.id=s.mailbox_id WHERE s.lead_id=? "
+            "ORDER BY s.sent_ts, s.id", (lead_id,))
+        replies = db.rows(
+            "SELECT r.*, m.name AS mailbox_name FROM replies r "
+            "LEFT JOIN mailboxes m ON m.id=r.mailbox_id WHERE r.lead_id=? "
+            "ORDER BY r.received_ts, r.id", (lead_id,))
+    else:
+        sends = db.rows(
+            "SELECT s.*, m.from_email AS mailbox_email, m.name AS mailbox_name FROM sends s "
+            "LEFT JOIN mailboxes m ON m.id=s.mailbox_id WHERE lower(s.to_email)=? "
+            "ORDER BY s.sent_ts, s.id", (address,))
+        replies = db.rows(
+            "SELECT r.*, m.name AS mailbox_name FROM replies r "
+            "LEFT JOIN mailboxes m ON m.id=r.mailbox_id WHERE lower(r.from_email)=? "
+            "ORDER BY r.received_ts, r.id", (address,))
+    bodies = {}
+    if replies:
+        marks = ",".join("?" for _ in replies)
+        for row in db.rows("SELECT reply_id, body FROM reply_bodies WHERE reply_id IN (%s)"
+                           % marks, tuple(item["id"] for item in replies)):
+            bodies[row["reply_id"]] = row["body"] or ""
+    note = ""
+    missing = [item for item in replies
+               if not bodies.get(item["id"]) and (item.get("message_id") or "").strip()]
+    for box_id in sorted({int(item.get("mailbox_id") or 0) for item in missing}):
+        box = db.one("SELECT * FROM mailboxes WHERE id=?", (box_id,))
+        if not box or not (box.get("imap_host") or "").strip():
+            continue
+        wanted = [item["message_id"] for item in missing
+                  if int(item.get("mailbox_id") or 0) == box_id][:4]
+        found, error = mail.fetch_bodies(box, wanted)
+        if error and not note:
+            note = error
+        now = int(time.time())
+        for item in missing:
+            if int(item.get("mailbox_id") or 0) != box_id:
+                continue
+            text_value = found.get(item["message_id"]) or ""
+            if not text_value:
+                continue
+            bodies[item["id"]] = text_value
+            db.execute("INSERT INTO reply_bodies(reply_id, body, fetched_ts) VALUES(?,?,?) "
+                       "ON CONFLICT(reply_id) DO UPDATE SET body=excluded.body, "
+                       "fetched_ts=excluded.fetched_ts", (item["id"], text_value, now))
+    messages = []
+    for row in sends:
+        messages.append({"kind": "sent", "id": row["id"], "ts": int(row.get("sent_ts") or 0),
+                         "subject": row.get("subject") or "", "body": row.get("body") or "",
+                         "from": row.get("mailbox_email") or "", "to": row.get("to_email") or "",
+                         "mailbox": row.get("mailbox_name") or "",
+                         "status": row.get("status") or "", "error": row.get("error") or ""})
+    for row in replies:
+        text_value = bodies.get(row["id"]) or ""
+        messages.append({"kind": "reply", "id": row["id"],
+                         "ts": int(row.get("received_ts") or 0),
+                         "subject": row.get("subject") or "",
+                         "body": text_value or (row.get("snippet") or ""),
+                         "snippet": row.get("snippet") or "", "full": bool(text_value),
+                         "from": row.get("from_email") or "",
+                         "to": focus.get("mailbox_email") or "",
+                         "mailbox": row.get("mailbox_name") or "",
+                         "class": row.get("class") or "",
+                         "is_bounce": bool(row.get("is_bounce"))})
+    messages.sort(key=lambda item: (item["ts"], 0 if item["kind"] == "sent" else 1))
+    return {"ok": True, "messages": messages,
+            "focus": {"kind": "reply" if reply else "sent", "id": rid or sid},
+            "lead": {"id": lead_id, "email": focus.get("lead_email") or address,
+                     "company": focus.get("company") or "",
+                     "name": " ".join(part for part in (focus.get("first_name"),
+                                                       focus.get("last_name")) if part),
+                     "status": focus.get("lead_status") or ""},
+            "mailbox": focus.get("mailbox_name") or "", "note": note}
 
 
 def r_inbox_seen(p):
@@ -1561,10 +1741,10 @@ def r_domain_pull(p):
 
 
 def r_domain_enrich(p):
-    """Check a few domains against the current Common Crawl index, right now.
+    """Check a few domains against the Common Crawl index in the Hugging Face bucket, now.
 
-    Interactive on purpose, so it is small: the index is often slow (a 504 after half a
-    minute is normal for a big host), and the answer arrives in the page, not in a log.
+    Interactive on purpose, so it is small: each lookup reads one row group of one shard (a
+    few seconds), and the answer arrives in the page, not in a log.
     """
     names = [str(d).strip().lower() for d in (p.get("domains") or []) if str(d).strip()]
     try:
@@ -1580,34 +1760,31 @@ def r_domain_enrich(p):
     if not rows:
         return {"ok": True, "checked": 0, "hits": 0, "index": "", "errors": [],
                 "note": "Nothing to check - every domain here already has a footprint."}
+    errors = []
     try:
-        index = cc_job.latest_index()
+        crawl = (cc_index.bucket_crawls() or [""])[-1]
+        bands = cc_index.load_bands(crawl=crawl, source="bucket")
+        results = cc_index.match([row["domain"] for row in rows], bands=bands,
+                                 source="bucket")
     except Exception as exc:                        # noqa: BLE001 - the index may be down
         return {"ok": False, "error": "Common Crawl index unavailable: %s" % exc}
     checked = hits = 0
-    errors = []
     for row in rows:
         domain = row["domain"]
-        try:
-            body = net.text(cc_job.index_url(index, domain), timeout=15)
-        except net.NetError as exc:
-            if exc.status != 404:
-                errors.append("%s: HTTP %s" % (domain, exc.status))
-                continue
-            body = ""
-        except Exception as exc:                    # noqa: BLE001 - one bad domain only
-            errors.append("%s: %s" % (domain, exc))
-            continue
-        parsed = cc_job.parse_cc_lines(body, domain)
+        entry = results.get(domain) or {}
         checked += 1
-        if parsed["pages"]:
+        if entry.get("found"):
             hits += 1
+        stamp = entry.get("last")
+        if hasattr(stamp, "strftime"):
+            stamp = stamp.strftime("%Y-%m-%d")
+        else:
+            stamp = str(stamp or "")[:10]
         db.execute("UPDATE domains SET cc_pages=?, cc_last_crawl=?, cc_checked_ts=?, "
                    "updated_ts=? WHERE domain=?",
-                   (parsed["pages"], parsed["last_crawl"], db.now(), db.now(), domain))
-        time.sleep(0.3)
+                   (int(entry.get("pages") or 0), stamp, db.now(), db.now(), domain))
     db.event("domains", "footprint checked %d domains, %d with captures" % (checked, hits))
-    return {"ok": True, "index": index, "checked": checked, "hits": hits, "errors": errors}
+    return {"ok": True, "index": crawl, "checked": checked, "hits": hits, "errors": errors}
 
 
 def r_domain_scrape(p):
@@ -1919,6 +2096,119 @@ def r_chat(p):
                     provider_id=p.get("provider_id"))
 
 
+def r_logins(q=None):
+    """The saved website logins, without passwords."""
+    return {"ok": True, "logins": vault.list_all()}
+
+
+def r_login_save(p):
+    return vault.save(p or {})
+
+
+def r_login_delete(p):
+    return vault.delete((p or {}).get("id"))
+
+
+def r_login_reveal(p):
+    return vault.reveal((p or {}).get("id"))
+
+
+def r_login_run(p):
+    """Sign in to a site with its saved login."""
+    return vault.run_login(p or {})
+
+
+def r_browser_state(q=None):
+    """What the live browser is showing: URL, text, clickable elements, screenshot."""
+    shot = str((q or {}).get("shot", "1")).strip().lower() not in ("0", "false", "no")
+    return webbrowse.state(shot=shot)
+
+
+def r_browser_open(p):
+    """Visit a URL in the real browser."""
+    return webbrowse.open_url(p.get("url"), p.get("headed"))
+
+
+def r_browser_act(p):
+    """Click, type, press, scroll, go back or close the live browser."""
+    p = p or {}
+    return webbrowse.act(p.get("action") or "read", index=p.get("index"), text=p.get("text"),
+                         value=p.get("value"), submit=bool(p.get("submit")),
+                         key=p.get("key") or "", dy=p.get("dy") or 700,
+                         ms=p.get("ms") or 900, url=p.get("url") or "",
+                         js=p.get("js") or "", headed=p.get("headed"),
+                         x=p.get("x"), y=p.get("y"))
+
+
+def r_browser_close(p=None):
+    return webbrowse.close()
+
+
+def r_browser_show(p):
+    """Open the page in the person's own browser so they can watch or take over."""
+    url = str((p or {}).get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "No URL to open."}
+    if not url.lower().startswith(("http://", "https://")):
+        url = "https://" + url
+    if not hasattr(os, "startfile"):
+        return {"ok": False, "error": "This system has no default browser handler."}
+    try:
+        os.startfile(url)                          # noqa: S606 - the person's own browser
+    except Exception as exc:                       # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "url": url}
+
+
+def r_operator(p):
+    return operator.run(p.get("message"), history=p.get("history") or [],
+                        max_steps=p.get("max_steps") or operator.MAX_STEPS)
+
+
+def r_operator_status(q=None):
+    return operator.status()
+
+
+def r_operator_objectives(q=None):
+    return operator.objectives()
+
+
+def r_operator_objective_save(p):
+    return operator.objectives_save(p.get("text"))
+
+
+def r_operator_objective_update(p):
+    return operator.objective_update(p.get("id"), p.get("status"))
+
+
+def r_operator_objective_delete(p):
+    return operator.objective_delete(p.get("id"))
+
+
+def r_operator_objective_run(p):
+    return operator.objective_run(p.get("id"), cycles=p.get("cycles") or 1)
+
+
+def r_operator_agents(q=None):
+    return operator.agents()
+
+
+def r_operator_agent_read(p):
+    return operator.agent_read(p.get("id"))
+
+
+def r_operator_agent_stop(p):
+    return operator.agent_stop(p.get("id"))
+
+
+def r_operator_learn(p=None):
+    return operator.learn()
+
+
+def r_operator_lessons(q=None):
+    return operator.lessons()
+
+
 def r_oauth_status(q=None):
     return {"ok": True, **oauth.status()}
 
@@ -2213,13 +2503,46 @@ def r_army_turn(p):
                      send_direct=None if send is None else bool(send))
 
 
+ARMY_WRITE_LOCK = threading.Lock()
+ARMY_WRITE = {"running": False}
+
+
+def r_army_turn_all_status(q=None):
+    return {"ok": True, **ARMY_WRITE}
+
+
 def r_army_turn_all(p):
-    out = {"ok": True, "results": []}
-    for row in db.rows("SELECT id FROM soldiers WHERE state IN ('training','active') AND offer_id>0 ORDER BY id"):
-        out["results"].append(army.turn(row["id"]))
-    out["drafted"] = sum(1 for r in out["results"] if r.get("drafted"))
-    out["sent"] = sum(1 for r in out["results"] if r.get("ok") and not r.get("drafted"))
-    return out
+    if not ARMY_WRITE_LOCK.acquire(blocking=False):
+        return r_army_turn_all_status()
+    ARMY_WRITE.clear()
+    ARMY_WRITE.update(running=True, drafted=0, held=0, checked=0)
+
+    def worker():
+        try:
+            with army.TICK_LOCK:
+                source = army.settings().get("duckdb_path")
+                table = "army_source_contacts" if source else "radar_leads"
+                batch = {"through_id": db.scalar("SELECT COALESCE(MAX(id),0) FROM " + table),
+                         "signals": hunt.signal_companies()}
+                agents = db.rows("SELECT id FROM soldiers WHERE state IN ('training','active') "
+                                 "AND offer_id>0 ORDER BY id")
+                while agents:
+                    remaining = []
+                    for row in agents:
+                        result = army.turn(row["id"], batch=batch)
+                        if result.get("drafted") or result.get("held"):
+                            ARMY_WRITE["checked"] += 1
+                            ARMY_WRITE["drafted" if result.get("drafted") else "held"] += 1
+                            remaining.append(row)
+                    agents = remaining
+        except Exception as exc:
+            ARMY_WRITE["error"] = str(exc)[:240]
+        finally:
+            ARMY_WRITE["running"] = False
+            ARMY_WRITE_LOCK.release()
+
+    threading.Thread(target=worker, name="army-write-all", daemon=True).start()
+    return r_army_turn_all_status()
 
 
 def r_army_tick(p=None):
@@ -2235,7 +2558,15 @@ def r_army_draft_approve(p):
 
 
 def r_army_draft_send(p):
-    return army.send_draft(int(p.get("id") or 0))
+    with pipeline.SEND_LOCK:
+        return army.send_draft(int(p.get("id") or 0))
+
+
+def r_army_draft_reject_all(p):
+    if p.get("preview"):
+        return {"ok": True, "count": db.scalar(
+            "SELECT COUNT(*) FROM army_drafts WHERE status IN ('pending','approved','needs_evidence')")}
+    return army.reject_all_drafts()
 
 
 def r_army_draft_reject(p):
@@ -2258,10 +2589,101 @@ def r_army_suppress(p):
     return army.suppress(p.get("kind") or "domain", p.get("value") or "", p.get("reason") or "blocked by hand")
 
 
+# ------------------------------------------------------------------ desks
+def r_deliver_state(q=None):
+    return deliver.state(int((q or {}).get("limit") or 40))
+
+
+def r_deliver_refresh(p=None):
+    return deliver.refresh((p or {}).get("days"))
+
+
+def r_deliver_check(p):
+    return deliver.check_mailbox(int(p.get("mailbox_id") or p.get("id") or 0), p.get("days"))
+
+
+def r_deliver_restore(p=None):
+    return deliver.restore_mailboxes((p or {}).get("days"))
+
+
+def r_deliver_verify(p):
+    addresses = p.get("emails") or p.get("addresses") or []
+    if isinstance(addresses, str):
+        addresses = [a.strip() for a in addresses.replace(";", ",").split(",") if a.strip()]
+    return deliver.verify_list(addresses, int(p.get("limit") or 500))
+
+
+def r_replydesk_state(q=None):
+    return replydesk.state(int((q or {}).get("limit") or 60))
+
+
+def r_replydesk_queue(q=None):
+    return replydesk.queue(int((q or {}).get("limit") or 60))
+
+
+def r_replydesk_context(q=None):
+    return replydesk.context(int((q or {}).get("reply_id") or 0))
+
+
+def r_replydesk_auto(p=None):
+    return replydesk.auto((p or {}).get("limit"))
+
+
+def r_replydesk_classify(p):
+    return replydesk.classify(int(p.get("reply_id") or p.get("id") or 0), bool(p.get("force")))
+
+
+def r_replydesk_draft(p):
+    return replydesk.draft(int(p.get("reply_id") or p.get("id") or 0), p.get("goal") or "",
+                           p.get("tone") or "", int(p.get("offer_id") or 0))
+
+
+def r_replydesk_update(p):
+    return replydesk.update(int(p.get("draft_id") or p.get("id") or 0), p.get("subject"),
+                            p.get("body"))
+
+
+def r_replydesk_reject(p):
+    return replydesk.reject(int(p.get("draft_id") or p.get("id") or 0))
+
+
+def r_replydesk_send(p):
+    with pipeline.SEND_LOCK:
+        return replydesk.send(int(p.get("draft_id") or p.get("id") or 0))
+
+
+def r_director_state(q=None):
+    return director.state(int((q or {}).get("limit") or 20))
+
+
+def r_director_run(p):
+    return director.run(p.get("role") or "master", p.get("task") or "", "manual",
+                        int(p.get("max_steps") or 0), p.get("extra") or "")
+
+
+def r_director_digest(p=None):
+    return director.digest()
+
+
+def r_director_optimizer(p=None):
+    p = p or {}
+    return director.optimizer(int(p.get("days") or 14), bool(p.get("apply")),
+                              int(p.get("min_sends") or 120))
+
+
+def r_director_qa(p=None):
+    return director.qa_sweep(int((p or {}).get("limit") or 40))
+
+
+def r_director_tick(p=None):
+    return director.tick("manual")
+
+
 ROUTES_GET = {
     "/api/radar/state": r_radar_state,
     "/api/radar/live": r_radar_live,
     "/api/radar/territory": r_radar_territory,
+    "/api/army/turn_all/status": r_army_turn_all_status,
     "/api/army/state": r_army_state,
     "/api/army/drafts": r_army_drafts,
     "/api/rail": lambda q: rail.get(),
@@ -2269,6 +2691,8 @@ ROUTES_GET = {
     "/api/leads": r_leads,
     "/api/enrollments": r_enrollments,
     "/api/inbox": r_inbox,
+    "/api/sends": r_sends,
+    "/api/thread": r_thread,
     "/api/events": r_events,
     "/api/diagnose": lambda q: r_diagnose(),
     "/api/jobs": r_jobs,
@@ -2298,15 +2722,49 @@ ROUTES_GET = {
     "/api/offer/matches": r_offer_matches,
     "/api/offer/connections": r_offer_connections,
     "/api/llm/providers": r_llm_providers,
+    "/api/browser/state": r_browser_state,
+    "/api/logins": r_logins,
+    "/api/operator/status": r_operator_status,
+    "/api/operator/objectives": r_operator_objectives,
+    "/api/operator/agents": r_operator_agents,
+    "/api/operator/lessons": r_operator_lessons,
     "/api/oauth/status": r_oauth_status,
     "/api/oauth/start": r_oauth_start,
     "/api/social/state": lambda q: r_social_state(),
     "/api/social/task": r_social_task,
     "/api/social/workspace": r_social_workspace,
     "/api/social/section": r_social_section,
+    "/api/deliver/state": r_deliver_state,
+    "/api/replydesk/state": r_replydesk_state,
+    "/api/replydesk/queue": r_replydesk_queue,
+    "/api/replydesk/context": r_replydesk_context,
+    "/api/director/state": r_director_state,
 }
 
 ROUTES_POST = {
+    "/api/deliver/refresh": r_deliver_refresh,
+    "/api/deliver/check": r_deliver_check,
+    "/api/deliver/restore": r_deliver_restore,
+    "/api/deliver/verify": r_deliver_verify,
+    "/api/replydesk/auto": r_replydesk_auto,
+    "/api/replydesk/classify": r_replydesk_classify,
+    "/api/replydesk/draft": r_replydesk_draft,
+    "/api/replydesk/update": r_replydesk_update,
+    "/api/replydesk/reject": r_replydesk_reject,
+    "/api/replydesk/send": r_replydesk_send,
+    "/api/director/run": r_director_run,
+    "/api/director/digest": r_director_digest,
+    "/api/director/optimizer": r_director_optimizer,
+    "/api/director/qa": r_director_qa,
+    "/api/director/tick": r_director_tick,
+    "/api/browser/open": r_browser_open,
+    "/api/browser/act": r_browser_act,
+    "/api/browser/close": r_browser_close,
+    "/api/browser/show": r_browser_show,
+    "/api/logins/save": r_login_save,
+    "/api/logins/delete": r_login_delete,
+    "/api/logins/reveal": r_login_reveal,
+    "/api/logins/login": r_login_run,
     "/api/radar/parse": r_radar_parse,
     "/api/find/analyze": r_find_analyze,
     "/api/find/search": r_find_search,
@@ -2335,6 +2793,7 @@ ROUTES_POST = {
     "/api/army/draft/update": r_army_draft_update,
     "/api/army/draft/approve": r_army_draft_approve,
     "/api/army/draft/send": r_army_draft_send,
+    "/api/army/draft/reject-all": r_army_draft_reject_all,
     "/api/army/draft/reject": r_army_draft_reject,
     "/api/army/draft/rewrite": r_army_draft_rewrite,
     "/api/army/replies/sort": r_army_replies_sort,
@@ -2418,6 +2877,14 @@ ROUTES_POST = {
     "/api/llm/test": r_llm_test,
     "/api/match": r_match,
     "/api/chat": r_chat,
+    "/api/operator": r_operator,
+    "/api/operator/objective/save": r_operator_objective_save,
+    "/api/operator/objective/update": r_operator_objective_update,
+    "/api/operator/objective/delete": r_operator_objective_delete,
+    "/api/operator/objective/run": r_operator_objective_run,
+    "/api/operator/agent/read": r_operator_agent_read,
+    "/api/operator/agent/stop": r_operator_agent_stop,
+    "/api/operator/learn": r_operator_learn,
     "/api/social/upload": r_social_upload,
     "/api/social/remove": r_social_remove,
     "/api/social/make": r_social_make,
@@ -2448,8 +2915,24 @@ ROUTES_POST = {
 
 
 # ------------------------------------------------------------------ worker
+def inbox_loop(stop_event):
+    while not stop_event.is_set():
+        try:
+            res = pipeline.sync_inbox()
+            last_sync = time.time()
+            try:
+                res["sorted"] = army.sort_replies()
+            except Exception as e:
+                config.log("reply sorting failed: %s" % e)
+            with WORKER_LOCK:
+                WORKER["last_sync"] = int(last_sync)
+                WORKER["last_sync_result"] = res
+        except Exception as e:
+            config.log("worker sync failed: %s" % e)
+        stop_event.wait(600)
+
+
 def worker_loop(stop_event):
-    last_sync = 0
     with WORKER_LOCK:
         WORKER["running"] = True
         WORKER["started"] = int(time.time())
@@ -2465,19 +2948,10 @@ def worker_loop(stop_event):
             army.tick()
         except Exception as e:
             config.log("army tick failed: %s\n%s" % (e, traceback.format_exc()))
-        if time.time() - last_sync > 600:
-            try:
-                res = pipeline.sync_inbox()
-                last_sync = time.time()
-                try:
-                    res["sorted"] = army.sort_replies()
-                except Exception as e:
-                    config.log("reply sorting failed: %s" % e)
-                with WORKER_LOCK:
-                    WORKER["last_sync"] = int(last_sync)
-                    WORKER["last_sync_result"] = res
-            except Exception as e:
-                config.log("worker sync failed: %s" % e)
+        try:
+            director.tick()
+        except Exception as e:
+            config.log("director tick failed: %s\n%s" % (e, traceback.format_exc()))
         stop_event.wait(20)
     with WORKER_LOCK:
         WORKER["running"] = False
@@ -2861,6 +3335,7 @@ def serve(port=None, open_browser=True, window=False, tray=True):
     httpd = make_server(port)
     httpd.daemon_threads = True
     stop = threading.Event()
+    threading.Thread(target=inbox_loop, args=(stop,), daemon=True).start()
     threading.Thread(target=worker_loop, args=(stop,), daemon=True).start()
     url = "http://127.0.0.1:%d/" % port
     print("=" * 62)

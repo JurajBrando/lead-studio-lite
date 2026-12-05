@@ -323,9 +323,12 @@ def contact(signal_id, subject, body, email="", mailbox_id=0, offer_id=0):
     box = pipeline.mailbox_for(int(mailbox_id or 0))
     if not box:
         return {"ok": False, "error": "No active mailbox - add one in Mailboxes."}
-    if pipeline.sent_today(box["id"]) >= int(box.get("daily_limit") or 30):
+    if pipeline.sent_today(box["id"]) >= pipeline.daily_cap(box):
         return {"ok": False, "error": "%s is at its daily limit (%s)."
-                                      % (box["name"], box.get("daily_limit"))}
+                                      % (box["name"], pipeline.daily_cap(box))}
+    hold = pipeline.outreach_hold(box, lead["email"])
+    if hold:
+        return {"ok": False, "error": hold}
     settings = config.load_settings()
     fields = mail.lead_fields(lead)
     fields["sender_name"] = settings.get("sender_name") or ""

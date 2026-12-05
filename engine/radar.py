@@ -1102,18 +1102,9 @@ def exclude_terms(card):
 
 
 def pull_block(company, card, countries, include, exclude):
-    """'' when the company may enter the hunt, else the reason it was left out."""
+    """The card's own exclusions still apply; there is no country or industry gate."""
     text = company_text(company)
     folded = fold(text)
-    if countries:
-        country = country_of(company)
-        if not country or country not in countries:
-            return "outside the countries on the card"
-    if include and not any(fold(word) in folded for word in include):
-        view = assistant_view(card)
-        extra = view["use_cases"] + list(view["needs"]) + list(card.get("pain_signals") or [])
-        if not any(len(str(word)) >= 4 and fold(word) in folded for word in extra):
-            return "not in the industries on the card"
     for word in exclude:
         if fold(word) in folded:
             return "out: " + word
