@@ -21,6 +21,8 @@ from engine import db, scheduler  # noqa: E402
 from engine.jobs import bankruptcy, merge, mx, nrd  # noqa: E402
 from engine.jobs.base import Context, Job  # noqa: E402
 
+db.init_db()          # these tests write straight into a fresh data folder
+
 FILINGS_HTML = """
 <table>
   <tr><th>State</th><th>District</th><th>Filed</th><th>Debtor</th><th>Case No</th>

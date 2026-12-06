@@ -175,13 +175,21 @@ def smtp_open(box, timeout=40):
         elif user and pw:
             s.login(user, pw)
         elif not user or not pw:
+            # A server that asks for a login cannot be used without a password. One that does
+            # not ask (a local relay, a test sink) takes the message as it is.
             try:
-                s.quit()
+                needs_auth = s.has_extn("auth")
             except (smtplib.SMTPException, OSError):
-                pass
-            return None, ("No password is saved for %s. Open the mailbox, paste the "
-                          "password once and press Save - an empty password is never "
-                          "tested, so it cannot pass." % (box.get("from_email") or "this mailbox"))
+                needs_auth = True
+            if needs_auth:
+                try:
+                    s.quit()
+                except (smtplib.SMTPException, OSError):
+                    pass
+                return None, ("No password is saved for %s. Open the mailbox, paste the "
+                              "password once and press Save - an empty password is never "
+                              "tested, so it cannot pass."
+                              % (box.get("from_email") or "this mailbox"))
         return s, ""
     except smtplib.SMTPAuthenticationError as e:
         return None, ("The server rejected the username/password (%s). Gmail, Outlook and most providers "

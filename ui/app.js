@@ -6643,13 +6643,20 @@
     var root = openModal({
       wide: true,
       title: 'LinkedIn data (leads.cm)',
-      subtitle: 'About 105 million contacts in 237 countries, downloaded to data/linkedin.db. ' +
-        'Only contacts with an email are kept; bounced addresses are dropped.',
+      subtitle: 'About 105 million contacts in 237 countries, saved as linkedin.db in the folder ' +
+        'you choose (data/ by default). Only contacts with an email are kept; bounced addresses ' +
+        'are dropped.',
       body: '<div id="li-status" class="small dim">Loading...</div>' +
         '<div class="card tight mt"><div class="card-head"><h3>Download</h3></div>' +
         '<div class="row"><div class="field"><label>Countries</label>' +
         '<input type="text" id="li-countries" value="all" placeholder="all, or: Slovakia, Czech Republic">' +
         '</div></div>' +
+        '<div class="row" style="align-items:end"><div class="field"><label>Save to folder</label>' +
+        '<input type="text" id="li-path" placeholder="data (default)" autocomplete="off"></div>' +
+        '<button class="btn" id="li-browse" style="flex:0 0 auto" ' +
+        'title="Choose the folder in a window">Browse...</button></div>' +
+        '<div class="small dim" id="li-path-note" style="margin:4px 0 10px"></div>' +
+        '<div id="li-move-box"></div>' +
         '<div class="small">Email status to keep (only United States files have one): ' +
         statusBoxes('dl', ['valid', 'good', 'risky']) + '</div>' +
         '<label class="check small"><input type="checkbox" id="li-unchecked" checked> ' +
@@ -6679,7 +6686,8 @@
         $('#li-start', r).onclick = function () {
           var params = { countries: $('#li-countries', r).value || 'all',
             statuses: picked(r, 'dl').join(','),
-            no_status: $('#li-unchecked', r).checked ? 'keep' : 'skip' };
+            no_status: $('#li-unchecked', r).checked ? 'keep' : 'skip',
+            dest: ($('#li-path', r).value || '').trim() };
           if (!params.statuses && params.no_status === 'skip') {
             toast('Pick at least one status to keep.', 'err'); return;
           }
@@ -6688,6 +6696,30 @@
               if (!res.ok) toast(res.error, 'err'); else toast('Download started');
               paint();
             });
+        };
+        $('#li-browse', r).onclick = function () {
+          var b = this; b.disabled = true; b.textContent = 'Choosing...';
+          call('/api/linkedin/folder', {}).then(function (res) {
+            b.disabled = false; b.textContent = 'Browse...';
+            if (!res.ok) {
+              if (!res.cancelled) toast(res.error || 'Could not open the folder dialog', 'err');
+              return;
+            }
+            var inp = $('#li-path', r);
+            if (inp) inp.value = res.folder || '';
+            if (res.can_move) offerMove(res.path, res.before_folder, r);
+            paint();
+          });
+        };
+        var pathInput = $('#li-path', r);
+        if (pathInput) pathInput.onchange = function () {
+          var value = (pathInput.value || '').trim();
+          if (!value) return;
+          call('/api/linkedin/path', { path: value }).then(function (res) {
+            if (!res.ok) { toast(res.error || 'That folder cannot be used', 'err'); return; }
+            pathInput.value = res.folder || value;
+            paint();
+          });
         };
         function pullParams() {
           return { countries: $('#lp-countries', r).value, titles: $('#lp-titles', r).value,
@@ -6731,6 +6763,29 @@
         }, 4000);
       }
     });
+    function offerMove(path, beforeFolder, host) {
+      var box = $('#li-move-box', host || root);
+      if (!box) return;
+      if (!path) { box.innerHTML = ''; box.removeAttribute('data-for'); return; }
+      if (box.getAttribute('data-for') === path) return;
+      box.setAttribute('data-for', path);
+      box.innerHTML = '<div class="callout small mt">The linkedin.db already downloaded is ' +
+        'still in <span class="mono">' + h(beforeFolder || '') + '</span>. ' +
+        '<button class="btn sm" id="li-move">Move it to the new folder</button></div>';
+      var mv = $('#li-move', host || root);
+      if (!mv) return;
+      mv.onclick = function () {
+        mv.disabled = true;
+        call('/api/linkedin/move', { to: path }).then(function (m) {
+          if (!m.ok) { mv.disabled = false; toast(m.error || 'Could not move it', 'err'); return; }
+          box.innerHTML = '<div class="callout small mt">Moved to <span class="mono">' +
+            h(m.path) + '</span></div>';
+          box.removeAttribute('data-for');
+          toast(m.moved ? 'Database moved' : (m.note || 'Nothing to move'));
+          paint();
+        });
+      };
+    }
     function paint() {
       call('/api/linkedin/status').then(function (st) {
         var box = root.querySelector('#li-status');
@@ -6748,6 +6803,22 @@
             num(counted.companies) + ' companies - ' + Object.keys(counted.by_status || {}).map(function (k) {
               return h(k) + ' ' + num(counted.by_status[k]);
             }).join(' - ') + '</div>' : '');
+        var inp = root.querySelector('#li-path');
+        if (inp && document.activeElement !== inp) inp.value = st.folder || '';
+        var note = root.querySelector('#li-path-note');
+        if (note && document.activeElement !== inp) {
+          note.innerHTML = st.exists
+            ? 'linkedin.db <span class="mono">' + h(st.path) + '</span> - ' +
+              num(st.contacts || 0) + ' contacts kept there.'
+            : 'No linkedin.db in that folder yet - the download starts from the first file.';
+        }
+        var moveBox = root.querySelector('#li-move-box');
+        if (moveBox) {
+          if (st.can_move && st.prev_path) offerMove(st.path, st.prev_folder || '');
+          else if (moveBox.getAttribute('data-for')) {
+            moveBox.innerHTML = ''; moveBox.removeAttribute('data-for');
+          }
+        }
       });
       call('/api/jobs/live').then(function (res) {
         var live = root.querySelector('#li-live');

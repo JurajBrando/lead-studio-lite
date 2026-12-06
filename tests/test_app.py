@@ -75,13 +75,20 @@ class SMTPSink(socketserver.ThreadingTCPServer):
 
 
 def setUpModule():
-    global SINK
+    global SINK, ADDRESS_CHECK
     db.init_db()
+    # The test domains have no DNS, so the real address check would block every send.
+    ADDRESS_CHECK = mock.patch("engine.deliver.check_address",
+                               side_effect=lambda address, refresh=False: {
+                                   "address": address, "status": "valid", "detail": "ok",
+                                   "mx": ["mx.test.local"], "cached": False})
+    ADDRESS_CHECK.start()
     SINK = SMTPSink()
     threading.Thread(target=SINK.serve_forever, daemon=True).start()
 
 
 def tearDownModule():
+    ADDRESS_CHECK.stop()
     if SINK:
         SINK.shutdown()
     db.close()
@@ -342,12 +349,32 @@ class ReplyTests(unittest.TestCase):
             "subject": "Undeliverable: Hello", "date": "today",
             "message_id": "<bounce-1@target-test.com>",
             "in_reply_to": [self.send["message_id"]],
+            "bounce_report": "Diagnostic-Code: smtp; 550 5.1.1 User unknown",
         }]
         with mock.patch.object(mail, "fetch_recent", return_value=(fake, "")):
             res = pipeline.sync_inbox()
         self.assertEqual(res["new_bounces"], 1)
         lead = db.one("SELECT * FROM leads WHERE id=?", (self.lead,))
         self.assertEqual(lead["status"], "bounced")
+
+    def test_a_soft_bounce_pauses_instead_of_suppressing(self):
+        fake = [{
+            "from": "Mail Delivery System <MAILER-DAEMON@target-test.com>",
+            "address": "mailer-daemon@target-test.com",
+            "subject": "Delayed delivery: Hello", "date": "today",
+            "message_id": "<bounce-2@target-test.com>",
+            "in_reply_to": [self.send["message_id"]],
+            "bounce_report": "Diagnostic-Code: smtp; 452 4.2.2 Mailbox full",
+        }]
+        with mock.patch.object(mail, "fetch_recent", return_value=(fake, "")):
+            res = pipeline.sync_inbox()
+        self.assertEqual(res["new_bounces"], 1)
+        lead = db.one("SELECT * FROM leads WHERE id=?", (self.lead,))
+        self.assertEqual(lead["status"], "contacted")
+        en = db.one("SELECT * FROM enrollments WHERE lead_id=?", (self.lead,))
+        self.assertEqual(en["status"], "paused")
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM suppressions WHERE email=?",
+                                   (lead["email"],)), 0)
 
     def test_an_unsubscribe_answer_is_not_a_sales_reply(self):
         fake = [{

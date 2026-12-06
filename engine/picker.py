@@ -81,7 +81,31 @@ def choose(title="Choose a file", extensions=IMPORT_EXTENSIONS):
     return path or ""
 
 
-def _command(out_path, title, extensions, multi=False):
+def choose_folder(title="Choose a folder", initial=""):
+    """Show the folder dialog and return the chosen folder, or "" when cancelled."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except tk.TclError:
+        pass
+    try:
+        path = filedialog.askdirectory(
+            parent=root, title=title,
+            initialdir=initial if initial and os.path.isdir(initial) else os.path.expanduser("~"),
+            mustexist=False)
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+    return str(path or "")
+
+
+def _command(out_path, title, extensions, multi=False, folder=False, initial=""):
     """How to start the child dialog: this app, so it works frozen as well."""
     if config.FROZEN:
         base = [sys.executable]
@@ -91,11 +115,24 @@ def _command(out_path, title, extensions, multi=False):
                   "--extensions", ",".join(extensions)]
     if multi:
         cmd.append("--multi")
+    if folder:
+        cmd += ["--folder", "--initial", initial or ""]
     return cmd
 
 
 def ask(title="Choose a file", extensions=None, timeout=TIMEOUT, multi=False):
     """Open the dialog from a request handler. Returns {ok, path} or {ok, cancelled}."""
+    return _ask(title=title, extensions=extensions, timeout=timeout, multi=multi)
+
+
+def ask_folder(title="Choose a folder", initial="", timeout=TIMEOUT):
+    """The same dialog, picking a folder: where a download should be written."""
+    return _ask(title=title, timeout=timeout, folder=True, initial=initial)
+
+
+def _ask(title="Choose a file", extensions=None, timeout=TIMEOUT, multi=False,
+         folder=False, initial=""):
+    """Run the child dialog and read back what it chose."""
     extensions = tuple(extensions or IMPORT_EXTENSIONS)
     if not available():
         raise PickerError("This build has no file dialog (tkinter is missing). "
@@ -106,7 +143,7 @@ def ask(title="Choose a file", extensions=None, timeout=TIMEOUT, multi=False):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     try:
-        result = subprocess.run(_command(out_path, title, extensions, multi),
+        result = subprocess.run(_command(out_path, title, extensions, multi, folder, initial),
                                 capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=timeout, creationflags=flags,
                                 env=env)
@@ -127,6 +164,10 @@ def ask(title="Choose a file", extensions=None, timeout=TIMEOUT, multi=False):
             pass
     if not chosen:
         return {"ok": True, "cancelled": True}
+    if folder:
+        return {"ok": True, "cancelled": False, "path": chosen, "paths": [chosen],
+                "name": os.path.basename(chosen.rstrip("\\/")) or chosen,
+                "exists": os.path.isdir(chosen)}
     if multi:
         paths = [line.strip() for line in chosen.splitlines() if line.strip()]
         return {"ok": True, "cancelled": False, "paths": paths,
@@ -144,10 +185,15 @@ def main(argv=None):
     parser.add_argument("--title", default="Choose a file")
     parser.add_argument("--extensions", default="")
     parser.add_argument("--multi", action="store_true")
+    parser.add_argument("--folder", action="store_true",
+                        help="pick a folder instead of a file")
+    parser.add_argument("--initial", default="", help="folder the dialog opens on")
     args = parser.parse_args(argv)
     extensions = tuple(x for x in args.extensions.split(",") if x) or IMPORT_EXTENSIONS
     try:
-        if args.multi:
+        if args.folder:
+            text = choose_folder(args.title, args.initial) or ""
+        elif args.multi:
             text = "\n".join(choose_many(args.title, extensions))
         else:
             text = choose(args.title, extensions) or ""

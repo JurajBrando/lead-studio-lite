@@ -49,6 +49,9 @@ def main(argv=None):
     ap.add_argument("--extensions", default="", help="comma separated (with --pick-file)")
     ap.add_argument("--multi", action="store_true",
                     help="let the dialog choose several files (with --pick-file)")
+    ap.add_argument("--folder", action="store_true",
+                    help="pick a folder instead of a file (with --pick-file)")
+    ap.add_argument("--initial", default="", help="folder the dialog opens on (with --pick-file)")
     ap.add_argument("--version", action="store_true")
     args = ap.parse_args(argv)
 
@@ -61,9 +64,11 @@ def main(argv=None):
         # disturb the server's event loop.
         from engine import picker
         argv_pick = ["--out", args.out, "--title", args.title,
-                     "--extensions", args.extensions]
+                     "--extensions", args.extensions, "--initial", args.initial]
         if args.multi:
             argv_pick.append("--multi")
+        if args.folder:
+            argv_pick.append("--folder")
         return picker.main(argv_pick)
 
     if args.video_maker:

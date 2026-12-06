@@ -62,6 +62,8 @@ DEFAULTS = {
     # The offers shipped in the app are the distributor's recommendations; keep them
     # read-only for the person running it. Unlock in Settings to edit your own build.
     "offers_locked": True,
+    # Where Leads > LinkedIn data keeps its linkedin.db. Empty means data/linkedin.db.
+    "linkedin": {"db_path": ""},
     "ui": {"density": "comfortable"},
 }
 

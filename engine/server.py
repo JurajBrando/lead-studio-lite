@@ -1573,6 +1573,50 @@ def r_linkedin_search(q):
         levels=q.get("levels") or "")}
 
 
+def r_linkedin_folder(p=None):
+    """Open the folder dialog; the folder picked becomes where linkedin.db is kept."""
+    before = leadscm.db_path()
+    try:
+        chosen = picker.ask_folder("Where should linkedin.db be saved?",
+                                   os.path.dirname(before))
+    except picker.PickerError as exc:
+        return {"ok": False, "error": str(exc)}
+    if chosen.get("cancelled"):
+        return {"ok": False, "cancelled": True, "error": "No folder chosen."}
+    picked = chosen.get("path") or ""
+    if not picked:
+        return {"ok": False, "cancelled": True, "error": "No folder chosen."}
+    try:
+        path = leadscm.set_db_path(picked)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    can_move = (not os.path.exists(path) and os.path.exists(before)
+                and os.path.normcase(before) != os.path.normcase(path))
+    return {"ok": True, "path": path, "folder": os.path.dirname(path),
+            "exists": os.path.exists(path), "can_move": can_move,
+            "before": before, "before_folder": os.path.dirname(before)}
+
+
+def r_linkedin_path(p):
+    """A folder typed into the panel instead of picked in the dialog."""
+    try:
+        path = leadscm.set_db_path((p or {}).get("path") or "")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "path": path, "folder": os.path.dirname(path),
+            "exists": os.path.exists(path)}
+
+
+def r_linkedin_move(p):
+    """Move the database that is already downloaded into the new folder."""
+    if any((j or {}).get("key") == "linkedin_download" for j in scheduler.live()):
+        return {"ok": False, "error": "Stop the download first, then move the database."}
+    try:
+        return leadscm.move_db((p or {}).get("to") or "")
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def r_jobs_live(q=None):
     return {"ok": True, "running": scheduler.live()}
 
@@ -2746,6 +2790,9 @@ ROUTES_POST = {
     "/api/deliver/check": r_deliver_check,
     "/api/deliver/restore": r_deliver_restore,
     "/api/deliver/verify": r_deliver_verify,
+    "/api/linkedin/folder": r_linkedin_folder,
+    "/api/linkedin/path": r_linkedin_path,
+    "/api/linkedin/move": r_linkedin_move,
     "/api/replydesk/auto": r_replydesk_auto,
     "/api/replydesk/classify": r_replydesk_classify,
     "/api/replydesk/draft": r_replydesk_draft,

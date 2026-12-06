@@ -2,6 +2,16 @@
 
 ### Added
 
+- **Leads > LinkedIn data: choose where linkedin.db is saved** (`engine/leadscm.py`,
+  `engine/picker.py`, `engine/server.py`, `ui/app.js`). The download panel has a **Save to
+  folder** field and a **Browse...** button that opens the native folder dialog on this
+  computer (the same child-process picker the importer uses, so tkinter never runs in the
+  server's thread). The choice is stored in settings, so the status line, the pull into Leads
+  and the free-disk guard all follow it; the job takes a `dest` parameter as well. When the
+  chosen folder is empty and a linkedin.db exists elsewhere, the panel offers **Move it to the
+  new folder** (refused while a download is running, and never overwrites a file). The path can
+  also be typed. On this machine D: is down to ~2 GB, so the download can now go to another
+  disk without losing the 27,773 contacts already kept.
 - **One sending rule, one quota ledger, and sender health you can see** (`engine/deliver.py`,
   `engine/pipeline.py`, `engine/army.py`, `engine/server.py`, `ui/app.js`). Every sender now asks
   `deliver` before writing a row: 5 a day while a mailbox warms up, 7 in its second week, then

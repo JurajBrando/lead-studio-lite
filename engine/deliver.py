@@ -345,13 +345,15 @@ def cap(box):
 def _cap(box, state="ok"):
     """cap() with the domain's state already in hand, for callers that loop over boxes."""
     box = box or {}
-    limit = max(5, min(10, int(box.get("daily_limit") or 5)))
+    # The mailbox's own limit is the ceiling; warming up and a throttled domain only lower it,
+    # so a box deliberately set to 2 a day is never pushed to 5.
+    limit = max(1, min(10, int(box.get("daily_limit") or 5)))
     start = int(box.get("warmup_start_ts") or box.get("created_ts") or 0)
     base = limit
     if start:
         age_days = (_now() - start) / 86400.0
         if age_days < 7:
-            base = 5
+            base = min(5, limit)
         elif age_days < 14:
             base = min(7, limit)
     if state == "throttle":
