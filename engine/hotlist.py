@@ -10,11 +10,13 @@ result is `data/hot/hot_<date>.csv` with the same columns as the hot list the us
 import csv
 import json
 import os
+from datetime import datetime
 
 from . import config, db
+from .page_changes import KINDS as PAGE_CHANGE_KINDS
 
 COLUMNS = ["heat", "offer", "signal", "reason", "first email question", "email", "first name",
-           "title", "email confidence", "company", "domain", "evidence"]
+           "title", "email confidence", "company", "domain", "evidence", "detected at", "source link"]
 
 # Signal -> (heat, the reason said plainly, the first question). {name}, {company}, {domain},
 # {tool} and {place} are filled from the signal and the lead.
@@ -77,7 +79,6 @@ GENERIC_MAILBOXES = ("info@", "hello@", "contact@", "sales@", "office@", "suppor
 
 def row_date(ts):
     try:
-        from datetime import datetime
         return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d")
     except (TypeError, ValueError, OSError):
         return ""
@@ -163,12 +164,15 @@ def build(days=2, limit=500, write_csv=True):
                                                      "training data", "data annotat", "llm", "ai engineer")):
             skipped += 1
             continue
-        if kind not in KINDS:
+        page_change = kind in PAGE_CHANGE_KINDS.values()
+        if kind not in KINDS and not page_change:
             skipped += 1                      # mx_missing and the like are not a buying signal
             continue
         lead = _lead_for(signal)
         key = ((lead or {}).get("email") or "") + "|" + str(signal.get("kind")) + "|" + \
               str(signal.get("domain") or signal.get("company"))
+        if page_change:
+            key = (kind, signal["source_url"], signal["ts"])
         if key in seen:
             continue
         seen.add(key)
@@ -182,19 +186,24 @@ def build(days=2, limit=500, write_csv=True):
         company = (lead.get("company") or signal.get("company") or "").strip()
         values = {"first": first or "there", "company": company or "you", "domain": domain or "the site",
                   "tool": tool, "when": when}
+        change = _payload(signal).get("change", "") if page_change else ""
+        if page_change:
+            reason = kind.split("_")[1].title() + " page changed"
         rows.append({
             "heat": heat,
-            "offer": _offer_for(signal, lead),
+            "offer": "" if page_change else _offer_for(signal, lead),
             "signal": kind,
             "reason": reason.format(**values),
-            "first email question": question.format(**values),
+            "first email question": "" if page_change else question.format(**values),
             "email": (lead.get("email") or "").strip().lower(),
             "first name": first,
             "title": (lead.get("title") or "").strip(),
             "email confidence": _confidence(lead),
             "company": company,
             "domain": domain,
-            "evidence": tool,
+            "evidence": change if page_change else tool,
+            "detected at": datetime.fromtimestamp(signal["ts"]).astimezone().isoformat(timespec="seconds"),
+            "source link": signal.get("source_url") or "",
         })
     order = {"HOT": 0, "WARM": 1}
     rank = {"your_own_data": 0, "email_printed_on_site": 1, "general_inbox": 2,

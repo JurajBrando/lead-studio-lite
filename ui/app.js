@@ -15,6 +15,7 @@
             items: [], total: 0, took: 0, offset: 0, busy: false, error: '', searched: false,
             scan: null, verify: null, recover: null, auto: null },
     inboxFilter: 'all',
+    inboxClass: 'human',
     signalKind: '',
     offers: [],
     offerCat: '',
@@ -29,6 +30,8 @@
     llmProviders: null,
     llmPresets: [],
     social: null,
+    blacklist: null,
+    blacklistQ: '',
     domains: { items: [], total: 0, page: 1, pages: 1, q: '', source: '', stats: null, sources: [] },
     busy: false
   };
@@ -336,6 +339,10 @@
     $('#nav-leads').textContent = num(d.stats.leads_total);
     $('#nav-seqs').textContent = num(d.stats.sequences);
     $('#nav-inbox').textContent = num(d.stats.replies_total);
+    if ($('#nav-blacklist')) {
+      $('#nav-blacklist').textContent = num((state.blacklist && state.blacklist.total) ||
+        (d.stats && d.stats.suppressed) || 0);
+    }
     var auto = d.automation || {};
     if ($('#nav-jobs')) $('#nav-jobs').textContent = num(auto.due || 0);
     if ($('#nav-signals')) $('#nav-signals').textContent = num(auto.signals_new || 0);
@@ -437,6 +444,7 @@
     else if (state.view === 'osint') html = viewOsint(d);
     else if (state.view === 'sequences') html = viewSequences(d);
     else if (state.view === 'inbox') html = viewInbox(d);
+    else if (state.view === 'blacklist') html = viewBlacklist(d);
     else if (state.view === 'automation') html = viewAutomation(d);
     else if (state.view === 'signals') html = viewSignals(d);
     else if (state.view === 'brands') html = viewBrands(d);
@@ -474,6 +482,7 @@
     if (state.view === 'settings') wireSettings();
     if (state.view === 'mailboxes') wireMailboxes();
     if (state.view === 'inbox') wireInbox();
+    if (state.view === 'blacklist') wireBlacklist();
     if (state.view === 'sequences') wireSequences();
     if (state.view === 'ads') wireAds();
     if (state.view === 'agent') wireAgent();
@@ -845,6 +854,7 @@
       '</div>' +
       '<div class="op-log" id="op-log"></div>' +
       '<div class="op-agents" id="op-agents"></div>' +
+      '<div class="op-agent-view" id="op-agent-view" style="display:none"></div>' +
       '<div class="op-suggest" id="op-suggest">' +
       ['What should I do today?', 'Find 25 leads for my best offer', 'Check my connections', 'Run the next send', 'Learn from my replies'].map(function (s) {
         return '<button class="chip op-chip" data-op="' + h(s) + '">' + h(s) + '</button>';
@@ -1040,7 +1050,7 @@
     var box = $('#op-agents');
     if (!box) return;
     if (!rows || !rows.length) { box.innerHTML = ''; return; }
-    box.innerHTML = '<div class="hint small dim" style="margin-top:8px">Subagents - click one to read its result</div>' +
+    box.innerHTML = '<div class="hint small dim" style="margin-top:8px">Subagents - click one to open its report here, outside the chat</div>' +
       rows.slice(0, 8).map(function (a) {
         var cls = a.status === 'done' ? 'ok' : (a.status === 'failed' ? 'bad' : '');
         return '<div class="op-step ' + cls + '" data-agent="' + a.id + '" style="cursor:pointer">' +
@@ -1086,10 +1096,15 @@
       call('/api/operator/agent/read', { id: Number(row.dataset.agent) }).then(function (r) {
         if (!r || !r.ok) return;
         var a = r.agent || {};
-        state.operatorHistory.push({ role: 'assistant',
-          content: 'Subagent #' + a.id + ' (' + a.status + '): ' + (a.task || '') +
-            '\n\n' + (a.result || '(no result yet)') });
-        renderOperatorLog();
+        var view = $('#op-agent-view');
+        if (!view) return;
+        view.style.display = '';
+        view.innerHTML = '<div class="op-agent-head"><span>Subagent #' + h(String(a.id)) + ' - ' +
+          h(String(a.status || '')) + '</span><button class="btn sm ghost" id="op-agent-close">Hide</button></div>' +
+          '<div class="op-agent-task">' + h(String(a.task || '')) + '</div>' +
+          '<pre class="op-agent-body">' + h(String(a.result || '(no result yet)')) + '</pre>';
+        var close = $('#op-agent-close');
+        if (close) close.onclick = function () { view.style.display = 'none'; view.innerHTML = ''; };
       });
     };
     loadOperatorAgents();
@@ -1154,7 +1169,7 @@
       var wait = document.createElement('div');
       wait.className = 'op-step';
       wait.id = 'op-wait';
-      wait.innerHTML = '<span class="spin"></span> working - it may run several tools, this can take a minute';
+      wait.innerHTML = '<span class="spin"></span> working - it runs the tools first, then writes the answer; a long briefing can take a few minutes';
       log.appendChild(wait);
       log.scrollTop = log.scrollHeight;
     }
@@ -2352,14 +2367,14 @@
             '>' + h(b.name) + (b.unread ? ' · ' + b.unread + ' new' : '') +
             ' (' + num(b.total) + ')</option>';
         }).join('') + '</select> <select id="inbox-class" style="max-width:190px"><option value="">All kinds</option>' +
-        ['positive', 'not_now', 'reply', 'auto_reply', 'unsub', 'bounce', 'unsorted'].map(function (k) {
+        ['human', 'positive', 'not_now', 'reply', 'auto_reply', 'unsub', 'bounce', 'unsorted'].map(function (k) {
           var n = (res.classes || {})[k] || 0;
-          return '<option value="' + k + '"' + (RA.inboxClass === k ? ' selected' : '') + '>' + k.replace('_', ' ') + ' (' + n + ')</option>';
+          return '<option value="' + k + '"' + (RA.inboxClass === k ? ' selected' : '') + '>' + (k === 'human' ? 'human replies' : k.replace('_', ' ')) + ' (' + n + ')</option>';
         }).join('') + '</select></div>' +
         (res.orphans ? '<div class="small dim">' + num(res.orphans) +
           ' replies came from a mailbox that has since been removed.</div>' : '');
       if (!res.replies.length) {
-        card.innerHTML = head + '<div class="empty"><div class="big">No replies yet</div>' +
+        card.innerHTML = head + '<div class="empty"><div class="big">' + (RA.inboxClass === 'human' ? 'No human replies yet' : 'No replies yet') + '</div>' +
           '<p>When someone answers one of your emails it lands here, their sequence stops, ' +
           'and their status flips to replied.</p></div>';
       } else {
@@ -2465,15 +2480,102 @@
       var lead = res.lead || {};
       var who = lead.name || lead.email || '';
       var count = res.messages.length;
+      var target = threadTarget(res, params);
       openModal({
         title: (res.messages[0] || {}).subject || '(no subject)',
         subtitle: (who ? who + ' - ' : '') + num(count) + ' message' + (count === 1 ? '' : 's') +
           (res.mailbox ? ' - ' + res.mailbox : ''),
         wide: true,
-        body: threadHtml(res),
-        footer: '<button class="btn ghost" data-close>Close</button>'
+        body: threadHtml(res) + threadComposer(res, target),
+        footer: '<button class="btn ghost" data-close>Close</button>' +
+          (target.reply_id ? '<button class="btn ghost" id="thread-ai">Draft with AI</button>' : '') +
+          '<button class="btn primary" id="thread-send">Send reply</button>',
+        onMount: function (root) { wireThread(root, target); }
       });
     });
+  }
+
+  // What the box at the bottom answers: the reply the thread was opened from, the last
+  // reply in it, or - when nothing came back yet - the send itself, as a follow-up.
+  function threadTarget(res, params) {
+    var last = null, picked = null;
+    (res.messages || []).forEach(function (m) {
+      if (m.kind !== 'reply') return;
+      last = m;
+      if (params.reply_id && Number(m.id) === Number(params.reply_id)) picked = m;
+    });
+    var reply = picked || last;
+    if (reply) {
+      return { reply_id: reply.id, subject: reply.subject || '',
+               to: reply.from || (res.lead || {}).email || '' };
+    }
+    return { send_id: params.send_id || 0, subject: '',
+             to: (res.lead || {}).email || '' };
+  }
+
+  function threadComposer(res, target) {
+    var subject = String(target.subject || (res.messages[0] || {}).subject || '');
+    subject = /^re:/i.test(subject) ? subject : 'Re: ' + subject;
+    return '<div class="thread-compose">' +
+      '<div class="compose-head"><strong>Reply</strong>' +
+      (res.mailbox ? ' <span class="small dim">from ' + h(res.mailbox) + '</span>' : '') +
+      (target.to ? ' <span class="small dim">to ' + h(target.to) + '</span>' : '') +
+      '</div>' +
+      '<input type="text" id="thread-subject" value="' + h(subject) + '" placeholder="Subject">' +
+      '<textarea id="thread-body" rows="7" placeholder="Write your reply..."></textarea>' +
+      '<div class="small dim">Ctrl+Enter sends. Nothing leaves until you press Send reply.</div>' +
+      '</div>';
+  }
+
+  function wireThread(root, target) {
+    var send = root.querySelector('#thread-send');
+    var ai = root.querySelector('#thread-ai');
+    var subj = root.querySelector('#thread-subject');
+    var body = root.querySelector('#thread-body');
+    var draftId = 0;
+
+    function doSend() {
+      var text = (body.value || '').trim();
+      if (!text) { toast('Write the reply first', 'err'); body.focus(); return; }
+      if (!confirm('Send this reply now?')) return;
+      send.disabled = true;
+      send.textContent = 'Sending...';
+      var payload = { subject: subj.value, body: text };
+      if (target.reply_id) payload.reply_id = target.reply_id;
+      else payload.send_id = target.send_id;
+      if (draftId) payload.draft_id = draftId;
+      call('/api/thread/reply', payload).then(function (r) {
+        if (!r.ok) {
+          toast(r.error || 'Send failed', 'err');
+          send.disabled = false;
+          send.textContent = 'Send reply';
+          return;
+        }
+        toast('Reply sent to ' + (r.to || 'them'));
+        openThread({ send_id: r.send_id });
+        refresh();
+      });
+    }
+
+    if (send) send.onclick = doSend;
+    if (body) body.onkeydown = function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); doSend(); }
+    };
+    if (ai) ai.onclick = function () {
+      ai.disabled = true;
+      ai.textContent = 'Writing...';
+      call('/api/replydesk/draft', { reply_id: target.reply_id }).then(function (r) {
+        ai.disabled = false;
+        ai.textContent = 'Draft with AI';
+        if (!r.ok) { toast(r.error || 'The writer did not answer', 'err'); return; }
+        var d = r.draft || {};
+        draftId = d.id || 0;
+        subj.value = d.subject || subj.value;
+        body.value = d.body || '';
+        body.focus();
+        toast('Draft ready - read it before sending');
+      });
+    };
   }
 
   function threadHtml(res) {
@@ -2924,7 +3026,9 @@
     html += '<div class="card mt" id="hot-card"><div class="card-head"><h2>TODAY HOT LIST</h2>' +
       '<div class="spacer"></div><span class="small dim">heat · offer · first email question</span></div>' +
       '<div class="toolbar"><button class="btn primary" data-act="hot-build">Build today\'s hot list</button>' +
-      '<span class="small dim" id="hot-note">Turns the findings below into the list worth a first email.</span></div>' +
+      '<button class="btn" data-act="page-change-sync">Sync page changes</button>' +
+      '<a class="btn" href="http://127.0.0.1:8793/" target="_blank" rel="noopener noreferrer">Manage watched pages</a>' +
+      '<span class="small dim" id="hot-note">Watch public pricing, location and careers pages. Use a title such as Pricing: Company for custom URLs.</span></div>' +
       '<div id="hot-result" class="small dim mt"></div></div>';
     html += '<div class="card tight" id="signal-filter" style="margin-bottom:12px">' +
       '<div class="small dim">Loading...</div></div>';
@@ -4756,6 +4860,34 @@
 
   var actions = {
     reload: function () { window.location.reload(); },
+    'bl-sweep': function (el) {
+      el.disabled = true; el.textContent = 'Scanning...';
+      call('/api/blacklist/sweep', { limit: 2000 }).then(function (r) {
+        el.disabled = false; el.textContent = 'Scan inbox for refusals';
+        if (!r.ok) { toast(r.error || 'Scan failed', 'err'); return; }
+        toast(r.added ? ('Blocked ' + r.added + ' more address' + (r.added === 1 ? '' : 'es'))
+          : 'No new refusals found');
+        loadBlacklist();
+      });
+    },
+    'bl-add': function () {
+      var address = $('#bl-address'), reason = $('#bl-reason');
+      var email = address ? address.value.trim() : '';
+      if (!email) { toast('Type an address first', 'err'); return; }
+      call('/api/blacklist/add', { address: email, reason: reason ? reason.value.trim() : '' })
+        .then(function (r) {
+          if (!r.ok) { toast(r.error || 'Could not add it', 'err'); return; }
+          toast(r.added ? (email + ' is blocked') : (email + ' was already blocked'));
+          if (address) address.value = '';
+          if (reason) reason.value = '';
+          loadBlacklist();
+        });
+    },
+    'bl-search': function () {
+      var search = $('#bl-search');
+      state.blacklistQ = search ? search.value.trim() : '';
+      loadBlacklist();
+    },
     'find-offer': function (el) {
       var f = state.find;
       var name = el.dataset.v || '';
@@ -5458,6 +5590,22 @@
       });
     },
     'domain-refresh': function () { loadDomains(); },
+    'page-change-sync': function (el) {
+      if (el) el.disabled = true;
+      var note = $('#hot-note');
+      if (note) note.textContent = 'Importing page changes…';
+      call('/api/jobs/run', { key: 'page_changes' }).then(function (r) {
+        if (el) el.disabled = false;
+        var summary = r.summary || {};
+        var message = r.ok ? num(summary.watches) + ' watched pages · ' + num(summary.added) +
+          ' new changes · ' + num(summary.errors) + ' watch errors' : (r.error || 'Could not import changes.');
+        if (note) note.textContent = message;
+        if (r.ok) {
+          var build = $('#hot-card [data-act="hot-build"]');
+          if (build) build.click();
+        }
+      });
+    },
     'hot-build': function (el) {
       var box = $('#hot-result');
       if (el) el.disabled = true;
@@ -5479,14 +5627,17 @@
             '</b> hot · <b>' + num(c.WARM) + '</b> warm · <b>' + num(c.with_email) +
             '</b> with an email</div><div class="table-wrap mt"><table><thead><tr>' +
             '<th>Heat</th><th>Offer</th><th>Signal</th><th>Reason</th><th>First email question</th>' +
-            '<th>Email</th><th>Company</th><th>Confidence</th></tr></thead><tbody>' +
+            '<th>Email</th><th>Company</th><th>Confidence</th><th>Detected</th><th>Evidence</th></tr></thead><tbody>' +
             rows.map(function (row) {
               return '<tr><td><span class="badge ' + (row.heat === 'HOT' ? 'red' : 'amber') + '">' +
                 h(row.heat) + '</span></td><td>' + h(row.offer || '—') + '</td><td class="small">' +
                 h(row.signal) + '</td><td class="small">' + h(row.reason) + '</td>' +
                 '<td class="small" style="max-width:360px">' + h(row['first email question']) + '</td>' +
                 '<td class="small">' + h(row.email || '—') + '</td><td>' + h(row.company || '') +
-                '</td><td class="small dim">' + h(row['email confidence']) + '</td></tr>';
+                '</td><td class="small dim">' + h(row['email confidence']) + '</td><td class="small">' +
+                h(row['detected at'] || '') + '</td><td class="small" style="min-width:220px;white-space:pre-line">' +
+                h(row.evidence || '') + (/^https?:\/\//i.test(row['source link'] || '')
+                  ? '<br><a href="' + h(row['source link']) + '" target="_blank" rel="noopener noreferrer">Source page</a>' : '') + '</td></tr>';
             }).join('') + '</tbody></table></div>' +
             '<div class="small dim mt">CSV: <span class="mono">' + h(r.path || '') + '</span></div>';
         }
@@ -9887,7 +10038,103 @@ function radarHuntHtml(r) {
   })();
 
 
-  var VIEWS = ['dashboard', 'find', 'radar', 'army', 'leads', 'osint', 'domains', 'sequences', 'inbox', 'automation', 'signals', 'results', 'brands', 'offers', 'match', 'social', 'ads', 'agent', 'mailboxes', 'settings'];
+  // ---- blacklist: the addresses that must never be emailed again
+  function loadBlacklist() {
+    var q = state.blacklistQ ? '?q=' + encodeURIComponent(state.blacklistQ) : '';
+    return call('/api/blacklist' + q).then(function (r) {
+      if (!r.ok) { toast(r.error || 'Could not load the blacklist', 'err'); return r; }
+      state.blacklist = r;
+      paintChrome();
+      if (state.view === 'blacklist') render();
+      return r;
+    });
+  }
+
+  function blacklistWhy(reason) {
+    var low = String(reason || '').toLowerCase();
+    var cls = low.indexOf('bounce') >= 0 ? 'grey'
+      : (low.indexOf('unsub') >= 0 || low.indexOf('not interested') >= 0 ||
+         low.indexOf('stop') >= 0 || low.indexOf('remove me') >= 0 ||
+         low.indexOf('thank') >= 0) ? 'red' : 'amber';
+    return '<span class="badge ' + cls + '">' + h(reason || 'blocked') + '</span>';
+  }
+
+  function viewBlacklist(d) {
+    var b = state.blacklist;
+    var html = pageHead('Blacklist',
+      'Anyone here is never contacted again. A reply that says unsubscribe, not interested ' +
+      'or stop emailing is added automatically, and every sender checks this list first.',
+      '<button class="btn" data-act="bl-sweep">Scan inbox for refusals</button>');
+    if (!b) {
+      setTimeout(loadBlacklist, 20);
+      return html + '<div class="empty"><div class="big">Reading the blacklist...</div></div>';
+    }
+    html += '<div class="grid cols-4" style="margin-bottom:14px">' +
+      kpi('On the list', num(b.total), 'addresses never contacted', '') +
+      kpi('Asked to stop', num(b.asked), 'unsubscribes and refusals', 'red') +
+      kpi('Bounces', num(b.bounced), 'dead addresses', '') +
+      kpi('Blocked leads', num(b.leads_unsubscribed), 'marked unsubscribed', '') + '</div>';
+    html += '<div class="card" style="margin-bottom:14px">' +
+      '<div class="row" style="align-items:end;gap:10px;flex-wrap:wrap">' +
+      '<div class="field grow"><label>Search the list</label>' +
+      '<input type="text" id="bl-search" placeholder="address, company or reason" value="' +
+      h(state.blacklistQ) + '"></div>' +
+      '<button class="btn" data-act="bl-search">Search</button>' +
+      '<div class="spacer" style="flex:1"></div>' +
+      '<div class="field grow"><label>Add an address</label>' +
+      '<input type="text" id="bl-address" placeholder="person@company.com"></div>' +
+      '<div class="field"><label>Why</label>' +
+      '<input type="text" id="bl-reason" placeholder="asked by phone" style="width:180px"></div>' +
+      '<button class="btn primary" data-act="bl-add">Add</button></div>' +
+      '<div class="small dim" style="margin-top:8px">Adding an address stops every queued email ' +
+      'to it and marks the lead unsubscribed. Removing one is the only way back in.</div></div>';
+    html += '<div class="card" style="padding:0">';
+    if (!b.entries.length) {
+      html += '<div class="empty"><div class="big">' +
+        (state.blacklistQ ? 'Nothing matches that search' : 'Nobody is blocked yet') +
+        '</div><p>' + (state.blacklistQ ? 'Try a shorter search.' :
+        'The first unsubscribe reply will show up here.') + '</p></div>';
+    } else {
+      html += '<div class="table-wrap"><table><thead><tr><th>Address</th><th>Company</th>' +
+        '<th>Why</th><th>Added</th><th></th></tr></thead><tbody>' +
+        b.entries.map(function (e) {
+          var who = [e.first_name, e.last_name].filter(Boolean).join(' ');
+          return '<tr><td><div class="t-email">' + h(e.email) + '</div>' +
+            (who ? '<div class="t-sub">' + h(who) + '</div>' : '') + '</td>' +
+            '<td class="small">' + h(e.company || e.domain || '-') + '</td>' +
+            '<td class="small">' + blacklistWhy(e.reason) + '</td>' +
+            '<td class="small dim nowrap">' + (e.created_ts ? fmtDate(e.created_ts) : '-') + '</td>' +
+            '<td class="right nowrap"><button class="btn sm ghost" data-bl-remove="' +
+            h(e.email) + '">Remove</button></td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function wireBlacklist() {
+    $$('[data-bl-remove]').forEach(function (b) {
+      b.onclick = function () {
+        var email = b.dataset.blRemove;
+        if (!confirm('Remove ' + email + ' from the blacklist? They can be emailed again.')) return;
+        call('/api/blacklist/remove', { address: email }).then(function (r) {
+          if (!r.ok) { toast(r.error || 'Could not remove it', 'err'); return; }
+          toast(email + ' removed from the blacklist');
+          loadBlacklist();
+        });
+      };
+    });
+    var search = $('#bl-search');
+    if (search) {
+      search.onkeydown = function (e) {
+        if (e.key === 'Enter') { state.blacklistQ = search.value.trim(); loadBlacklist(); }
+      };
+    }
+    var address = $('#bl-address');
+    if (address) address.onkeydown = function (e) { if (e.key === 'Enter') actions['bl-add'](); };
+  }
+
+  var VIEWS = ['dashboard', 'find', 'radar', 'army', 'leads', 'osint', 'domains', 'sequences', 'inbox', 'blacklist', 'automation', 'signals', 'results', 'brands', 'offers', 'match', 'social', 'ads', 'agent', 'mailboxes', 'settings'];
 
   function go(view) {
     if (view === 'daily') view = 'dashboard';
@@ -9903,6 +10150,7 @@ function radarHuntHtml(r) {
     if (view === 'find' && !state.find.offers) loadFindOffers();
     if (view === 'domains') loadDomains().then(function () { render(); });
     if (view === 'settings' && !state.llmProviders) loadLlm();
+    if (view === 'blacklist') loadBlacklist();
     if (view === 'results') {
       state.runs = null;
       loadRuns().then(function () { render(); pollResults(); });

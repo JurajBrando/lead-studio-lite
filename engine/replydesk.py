@@ -14,7 +14,7 @@ import re
 import secrets
 import time
 
-from . import aicopy, config, db, deliver, mail
+from . import aicopy, blacklist, config, db, deliver, mail
 
 DEFAULTS = {
     "auto_send": False,          # never mail a lead without a person seeing the draft
@@ -100,6 +100,7 @@ def classify(reply_id, force=False):
         return {"ok": True, "reply": reply, "cached": True}
     body = _body_of(reply)
     offer = _offer_for(reply.get("lead_id"))
+    refusal = blacklist.refusal((reply.get("subject") or "") + "\n" + body)
     prompt = (
         "A cold email got this answer. Work out what the person wants.\n\n"
         "WHAT WE SENT:\n%s\n\nWHAT THEY WROTE:\n%s\n\n"
@@ -113,12 +114,18 @@ def classify(reply_id, force=False):
     )
     data = {}
     error = ""
-    try:
-        got = aicopy.write("You classify sales replies. Facts only, no invention.",
-                           prompt, feature="reply_classify", max_tokens=400, temperature=0.1)
-        data = _json(got["text"])
-    except Exception as exc:                       # noqa: BLE001 - fall back to keywords
-        error = str(exc)[:200]
+    if refusal:
+        # "unsubscribe", "not interested", "stop emailing": no model needed, and no
+        # draft may ever be written for it.
+        data = {"intent": "unsubscribe", "sentiment": "negative", "objection": refusal,
+                "summary": "asked not to be contacted again"}
+    else:
+        try:
+            got = aicopy.write("You classify sales replies. Facts only, no invention.",
+                               prompt, feature="reply_classify", max_tokens=400, temperature=0.1)
+            data = _json(got["text"])
+        except Exception as exc:                   # noqa: BLE001 - fall back to keywords
+            error = str(exc)[:200]
     intent = str(data.get("intent") or "").strip().lower()
     if intent not in INTENTS:
         from . import army
@@ -132,9 +139,12 @@ def classify(reply_id, force=False):
              "wants_meeting": 1 if data.get("wants_meeting") else 0,
              "desk_state": reply.get("desk_state") or "new", "desk_ts": _now(),
              "class": cls, "classified_ts": _now()}
-    if data.get("summary"):
+    if data.get("summary") and cls != "unsub":
         patch["snippet"] = str(data["summary"])[:400]
     db.update("replies", reply["id"], patch)
+    if cls == "unsub":
+        blacklist.add(reply.get("from_email") or reply.get("lead_email") or "",
+                      "unsubscribe reply #%s" % reply["id"], "reply")
     try:
         from . import army
         army.apply_reply({**reply, **patch}, cls)
@@ -194,6 +204,7 @@ def queue(limit=60):
         "LEFT JOIN mailboxes m ON m.id=r.mailbox_id "
         "LEFT JOIN reply_drafts d ON d.id=(SELECT MAX(id) FROM reply_drafts WHERE reply_id=r.id) "
         "WHERE r.is_bounce=0 AND COALESCE(r.class,'') IN ('positive','reply','') "
+        "AND COALESCE(r.desk_state,'') <> 'answered' "
         "AND COALESCE(r.intent,'') NOT IN ('unsubscribe','auto_reply','wrong_person') "
         "AND lower(COALESCE(r.subject,'')) NOT LIKE '%automatic reply%' "
         "AND lower(COALESCE(r.subject,'')) NOT LIKE '%autoreply%' "
@@ -235,6 +246,8 @@ def draft(reply_id, goal="", tone="", offer_id=0):
     if not reply.get("intent"):
         classify(reply_id)
         reply = _reply_row(reply_id)
+    if reply.get("intent") == "unsubscribe" or db.is_suppressed(reply.get("from_email")):
+        return {"ok": False, "error": "They asked to be left alone; no draft is written."}
     offer = _offer_for(reply.get("lead_id")) or {}
     s = settings()
     link = ""
@@ -302,6 +315,30 @@ def reject(draft_id):
     return {"ok": True}
 
 
+def _deliver(box, to, subject, body, in_reply_to="", lead_id=0):
+    """Put one message on the wire and record it. Shared by the desk and the inbox."""
+    frm = (box.get("from_email") or "").strip()
+    msg_id = email.utils.make_msgid(domain=frm.split("@")[-1] if "@" in frm else None)
+    record = {"enrollment_id": 0, "step_id": 0, "lead_id": int(lead_id or 0),
+              "mailbox_id": box["id"], "to_email": to, "subject": subject,
+              "body": body, "message_id": msg_id, "token": secrets.token_hex(8),
+              "status": "sending", "sent_ts": _now(), "error": "", "attempts": 1}
+    send_id = deliver.reserve(box, record)
+    if not send_id:
+        return {"ok": False, "error": "Mailbox reached its daily limit."}
+    html = mail.plain_to_html(body)
+    ok, detail = mail.smtp_send(box, to, subject, body, html,
+                                unsub_mailto=frm, message_id=msg_id,
+                                in_reply_to=in_reply_to)
+    ts = _now()
+    if not ok:
+        db.update("sends", send_id, {"status": "failed", "error": str(detail)[:500], "sent_ts": ts})
+        return {"ok": False, "error": detail, "send_id": send_id}
+    db.update("sends", send_id, {"status": "sent", "message_id": detail or msg_id, "sent_ts": ts})
+    db.execute("UPDATE mailboxes SET last_send_ts=? WHERE id=?", (ts, box["id"]))
+    return {"ok": True, "send_id": send_id, "message_id": detail or msg_id, "ts": ts}
+
+
 def send(draft_id):
     """Send an approved reply in its thread, counting against the mailbox's one quota."""
     row = db.one("SELECT * FROM reply_drafts WHERE id=?", (int(draft_id or 0),))
@@ -326,31 +363,84 @@ def send(draft_id):
     to = (reply.get("from_email") or "").strip().lower()
     if not mail.valid_email(to):
         return {"ok": False, "error": "Their address is not valid."}
-    frm = (box.get("from_email") or "").strip()
-    msg_id = email.utils.make_msgid(domain=frm.split("@")[-1] if "@" in frm else None)
-    record = {"enrollment_id": 0, "step_id": 0, "lead_id": int(reply.get("lead_id") or 0),
-              "mailbox_id": box["id"], "to_email": to, "subject": row["subject"],
-              "body": row["body"], "message_id": msg_id, "token": secrets.token_hex(8),
-              "status": "sending", "sent_ts": _now(), "error": "", "attempts": 1}
-    send_id = deliver.reserve(box, record)
-    if not send_id:
-        return {"ok": False, "error": "Mailbox reached its daily limit."}
-    html = mail.plain_to_html(row["body"])
-    ok, detail = mail.smtp_send(box, to, row["subject"], row["body"], html,
-                                unsub_mailto=frm, message_id=msg_id,
-                                in_reply_to=reply.get("message_id") or "")
-    ts = _now()
+    result = _deliver(box, to, row["subject"], row["body"],
+                      in_reply_to=reply.get("message_id") or "",
+                      lead_id=int(reply.get("lead_id") or 0))
+    if not result["ok"]:
+        db.update("reply_drafts", row["id"], {"status": "failed",
+                                              "error": str(result["error"])[:300]})
+        return {"ok": False, "error": result["error"]}
+    db.update("reply_drafts", row["id"], {"status": "sent", "sent_ts": result["ts"],
+                                          "message_id": result["message_id"]})
+    db.update("replies", reply["id"], {"desk_state": "answered", "desk_ts": result["ts"]})
+    db.event("reply_sent", "%s answered %s" % ((box.get("from_email") or ""), to))
+    return {"ok": True, "send_id": result["send_id"], "to": to, "subject": row["subject"]}
+
+
+def answer(reply_id=0, send_id=0, subject="", body="", draft_id=0):
+    """Send a message typed in the inbox, inside the thread it answers.
+
+    reply_id answers an inbound message; send_id writes a follow-up to the address we
+    already emailed. The mailbox that owns the thread sends it, so the quota, the warmup
+    stage and the sending window all apply exactly as they do to a drafted answer.
+    """
+    body = str(body or "").strip()
+    if not body:
+        return {"ok": False, "error": "Write something first."}
+    reply = _reply_row(reply_id) if int(reply_id or 0) else None
+    sent = None
+    if not reply and int(send_id or 0):
+        sent = db.one(
+            "SELECT s.*, l.email AS lead_email, m.name AS mailbox_name, "
+            "m.from_email AS mailbox_email FROM sends s "
+            "LEFT JOIN leads l ON l.id=s.lead_id LEFT JOIN mailboxes m ON m.id=s.mailbox_id "
+            "WHERE s.id=?", (int(send_id),))
+        if not sent:
+            return {"ok": False, "error": "That email is no longer in the workspace."}
+    if not reply and not sent:
+        return {"ok": False, "error": "Pick the message you are answering."}
+    if reply:
+        if reply.get("is_bounce"):
+            return {"ok": False, "error": "That one is a bounce, not a person."}
+        refusal = blacklist.refusal((reply.get("subject") or "") + "\n" + _body_of(reply))
+        if refusal:
+            blacklist.add(reply.get("from_email"), "reply #%s: %s" % (reply["id"], refusal), "reply")
+            return {"ok": False, "error": "They asked to be left alone; nothing is sent."}
+        if reply.get("intent") == "unsubscribe" or db.is_suppressed(reply.get("from_email")):
+            return {"ok": False, "error": "They asked to be left alone; nothing is sent."}
+    source = reply or sent
+    to = str((reply.get("from_email") if reply else sent.get("to_email")) or "").strip().lower()
+    if not mail.valid_email(to):
+        return {"ok": False, "error": "Their address is not valid."}
+    box = db.one("SELECT * FROM mailboxes WHERE id=?", (int(source.get("mailbox_id") or 0),))
+    if not box:
+        return {"ok": False, "error": "The mailbox this thread belongs to is gone."}
+    ok, why = deliver.can_send(box)
     if not ok:
-        db.update("sends", send_id, {"status": "failed", "error": str(detail)[:500], "sent_ts": ts})
-        db.update("reply_drafts", row["id"], {"status": "failed", "error": str(detail)[:300]})
-        return {"ok": False, "error": detail}
-    db.update("sends", send_id, {"status": "sent", "message_id": detail or msg_id, "sent_ts": ts})
-    db.execute("UPDATE mailboxes SET last_send_ts=? WHERE id=?", (ts, box["id"]))
-    db.update("reply_drafts", row["id"], {"status": "sent", "sent_ts": ts,
-                                          "message_id": detail or msg_id})
-    db.update("replies", reply["id"], {"desk_state": "answered", "desk_ts": ts})
-    db.event("reply_sent", "%s answered %s" % (frm, to))
-    return {"ok": True, "send_id": send_id, "to": to, "subject": row["subject"]}
+        return {"ok": False, "error": why}
+    subject = str(subject or "").strip()[:200]
+    if not subject:
+        subject = "Re: " + str(source.get("subject") or "").strip()
+    if not subject.lower().startswith("re:"):
+        subject = "Re: " + subject
+    result = _deliver(box, to, subject, body,
+                      in_reply_to=str(source.get("message_id") or ""),
+                      lead_id=int(source.get("lead_id") or 0))
+    if not result["ok"]:
+        return {"ok": False, "error": result["error"]}
+    ts = result["ts"]
+    if reply:
+        db.update("replies", reply["id"], {"desk_state": "answered", "desk_ts": ts})
+        db.event("reply_sent", "%s answered %s" % ((box.get("from_email") or ""), to))
+    else:
+        db.event("followup_sent", "%s wrote to %s" % ((box.get("from_email") or ""), to))
+    if int(draft_id or 0):
+        draft = db.one("SELECT * FROM reply_drafts WHERE id=?", (int(draft_id),))
+        if draft and draft.get("status") == "pending":
+            db.update("reply_drafts", draft["id"], {"status": "sent", "sent_ts": ts,
+                                                   "message_id": result["message_id"]})
+    return {"ok": True, "send_id": result["send_id"], "to": to, "subject": subject,
+            "mailbox": box.get("name") or ""}
 
 
 def state(limit=60):

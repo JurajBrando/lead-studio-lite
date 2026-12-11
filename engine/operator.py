@@ -1,4 +1,4 @@
-'''The A.I. Operator on the dashboard.
+﻿'''The A.I. Operator on the dashboard.
 
 Full access: every read endpoint and every action endpoint the UI can call is reachable
 through app_read and app_action, and the common jobs have named tools of their own. The
@@ -17,10 +17,11 @@ import threading
 from . import config, db, devtools, learning, llm, optools
 
 NVIDIA_BASE = 'https://integrate.api.nvidia.com/v1'
-NVIDIA_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
+NVIDIA_MODEL = 'minimaxai/minimax-m3.1-flash'
 NVIDIA_NAME = 'NVIDIA NIM (Operator)'
 MAX_STEPS = 8
 RESULT_CHARS = 6000
+ANSWER_CHARS = 12000
 DONE_RE = re.compile(r'^\s*(done|complete|completed|finished)\b', re.I)
 
 # Subagents: at most three at once, read-only, stoppable between steps.
@@ -536,6 +537,94 @@ def _dispatch(name, arguments):
                                   'paths, then app_action with one of them.' % name}
 
 
+def _tidy(text_value):
+    '''A long answer stays whole; a JSON answer the model ran out of room to close is
+    still read instead of showing the person a half-written wrapper.'''
+    text_value = (text_value or '').strip()
+    try:
+        whole = json.loads(text_value)
+        if isinstance(whole, dict) and whole.get('answer') is not None:
+            return str(whole['answer'])[:ANSWER_CHARS]
+    except ValueError:
+        pass
+    cut = text_value.find('"answer"')
+    if cut >= 0:
+        rest = text_value[cut + 8:].lstrip()
+        if rest.startswith(':'):
+            rest = rest[1:].lstrip()
+        if rest.startswith('"'):
+            rest = rest[1:]
+            for tail in ('', '"', '"}', '\"}'):
+                try:
+                    return json.loads('"' + rest + tail)[:ANSWER_CHARS]
+                except ValueError:
+                    pass
+            while rest.endswith('\\'):
+                rest = rest[:-1]
+                try:
+                    return json.loads('"' + rest + '"')[:ANSWER_CHARS]
+                except ValueError:
+                    continue
+    return text_value[:ANSWER_CHARS]
+
+
+_NARRATION = re.compile(
+    r'(?im)^\s*(paragraph|section|step|point)\s+\d+\s*[:.)]'
+    r'|^\s*(we|i)\s+(need|must|should|have to|will now|can)\b'
+    r'|\blet me (think|write|draft|produce|structure|plan|consider)\b'
+    r'|\bthe user asked\b|\bneed to produce\b|\bwe must be careful\b'
+    r'|\bneed answer\b')
+
+
+def _looks_cut(text_value):
+    tail = str(text_value or '').strip()[-40:]
+    if not tail:
+        return True
+    return not re.search(r'[.!?:\)\]"`]$', tail)
+
+
+def _clean_answer(provider, question, draft):
+    '''Reasoning models sometimes leak their outline; rewrite it into the reply.'''
+    draft = str(draft or '').strip()
+    if not draft:
+        return draft
+    if not _NARRATION.search(draft[:2000]) and not _looks_cut(draft):
+        return draft
+    notes = draft[:ANSWER_CHARS]
+    out = draft
+    for _attempt in range(2):
+        try:
+            fixed = llm.chat([
+                {'role': 'system', 'content': 'You turn rough notes into the final reply a '
+                 'person reads. Output only the finished reply: plain prose, no notes about '
+                 'process, no "paragraph N" labels, no JSON, no preamble. Keep every fact '
+                 'and number from the notes. If the notes stop mid-sentence, finish that '
+                 'sentence and close the reply properly.'},
+                {'role': 'user', 'content': 'Question: %s\n\nNotes:\n%s'
+                 % (str(question)[:600], notes)},
+            ], provider_id=provider['id'], max_tokens=4096, temperature=0.2, timeout=180)
+        except llm.LLMError:
+            return draft
+        out = _tidy(fixed)
+        if _is_placeholder(out):
+            return draft
+        if not _NARRATION.search(out[:2000]) and not _looks_cut(out):
+            return out
+        notes = out[:ANSWER_CHARS]
+    return out
+
+
+def _is_placeholder(text_value):
+    value = str(text_value or '').strip().strip('"`\'')
+    if len(value) < 4:
+        return True
+    if value.lower() in ('none', 'n/a', 'tbd', 'placeholder', 'see above', 'as above'):
+        return True
+    if not any(ch.isalnum() for ch in value):
+        return True
+    return False
+
+
 def _parse(text_value):
     if not text_value:
         return None
@@ -773,7 +862,8 @@ def _system_prompt(goal=None, subagent=None, task='', extra_system=''):
         (focus or '') +
         ((extra_system.strip() + '\n\n') if extra_system and extra_system.strip() else '') +
         (('You are a research worker for the A.I. Operator. Do the job in the user message '
-          'with the read tools, then reply with {"answer": "..."} - the finding itself, in '
+          'with the read tools, then write the finding itself as the "answer" value of one '
+          'JSON object, in '
           'plain sentences. Never write about yourself, your status or an agent id. '
           'Do not ask questions; if something is impossible, say so plainly.\n\n')
          if subagent else '') +
@@ -787,7 +877,14 @@ def _system_prompt(goal=None, subagent=None, task='', extra_system=''):
         '- Prefer the named tools; app_action covers everything else. A tool name that is an\n'
         '  endpoint path, like "treg/search", also runs that endpoint. routes {} is long, so\n'
         '  narrow it: routes {"match": "treg"}.\n'
-        '- Keep the final answer short: what changed, the counts, and the next useful step.\n'
+        '- Answer at the length the question needs: one line for a simple check, the full\n'
+        '  detail - findings, counts, what changed, the next step - when the person asked for\n'
+        '  research, an analysis or an explanation. Write plain sentences inside the JSON\n'
+        '  string, never JSON or tool logs inside it. Everything you write is read by\n'
+        '  the person word for word: never narrate your process, never think out loud,\n'
+        '  never open with what you are about to do or mention a tool name.\n'
+        '- Subagent reports live in their own panel: quote only the line that matters, never\n'
+        '  paste a whole report into the chat.\n'
         '- If a tool returns an error, explain it plainly and suggest the fix.\n'
         '- A research or analysis job that needs many steps: call delegate with one clear task,\n'
         '  keep working, then read it with agent_read, using the exact id delegate returned.\n'
@@ -841,21 +938,34 @@ def _run(message, history=None, max_steps=MAX_STEPS, goal=None, subagent=None,
     messages.append({'role': 'user', 'content': text_value})
 
     steps = []
-    for _ in range(max(1, min(12, int(max_steps)))):
+    total = max(1, min(12, int(max_steps)))
+    for step_no in range(total):
         if subagent and subagent in _SUB_STOP:
             return {'ok': True, 'answer': 'Stopped.', 'steps': steps}
+        if step_no == total - 1:
+            messages.append({'role': 'user', 'content': 'This is your last tool call. After '
+                             'it, answer from the results you have instead of asking for more.'})
         try:
-            reply = llm.chat(messages, provider_id=provider['id'], max_tokens=700,
+            reply = llm.chat(messages, provider_id=provider['id'], max_tokens=4096,
                              temperature=0.1, timeout=180)
         except llm.LLMError as exc:
             return {'ok': False, 'error': str(exc), 'steps': steps}
 
         data = _parse(reply)
         if not data:
-            return {'ok': True, 'answer': reply.strip()[:4000], 'steps': steps}
+            return {'ok': True, 'steps': steps,
+                    'answer': _clean_answer(provider, text_value, _tidy(reply))}
         action, payload = _coerce(data)
         if action == 'answer':
-            return {'ok': True, 'answer': str(payload)[:4000], 'steps': steps}
+            answer = _tidy(str(payload))
+            if _is_placeholder(answer) and step_no < total - 1:
+                messages.append({'role': 'assistant', 'content': reply[:2000]})
+                messages.append({'role': 'user', 'content': 'That was a placeholder, '
+                                 'not an answer. Write the real reply now, in full '
+                                 'plain sentences.'})
+                continue
+            return {'ok': True, 'answer': _clean_answer(provider, text_value, answer),
+                    'steps': steps}
 
         tool = action.strip()
         arguments = _fix_arguments(tool, payload, data)
@@ -873,9 +983,50 @@ def _run(message, history=None, max_steps=MAX_STEPS, goal=None, subagent=None,
         messages.append({'role': 'user', 'content': 'TOOL RESULT %s: %s'
                          % (tool, _render(result))})
 
-    return {'ok': True, 'steps': steps,
-            'answer': 'I stopped after %d tool calls. Tell me to continue if you want me to '
-                      'keep going.' % len(steps)}
+    # Out of steps: the person still needs the finding, so one last call may only answer.
+    messages.append({'role': 'user', 'content': 'No more tool calls. Write the final answer '
+                     'now: the reply the person will read, in plain sentences, as long as '
+                     'the question needs. No JSON, no notes about your process, no '
+                     'outline labels.'})
+    answer = ''
+    try:
+        reply = llm.chat(messages, provider_id=provider['id'], max_tokens=4096,
+                         temperature=0.1, timeout=180)
+    except llm.LLMError as exc:
+        return {'ok': True, 'steps': steps,
+                'answer': 'I used %d tool calls and could not write the summary: %s'
+                          % (len(steps), exc)}
+    data = _parse(reply)
+    if data:
+        action, payload = _coerce(data)
+        if action == 'answer':
+            answer = _tidy(str(payload))
+    if _is_placeholder(answer):
+        messages.append({'role': 'assistant', 'content': reply[:2000]})
+        messages.append({'role': 'user', 'content': 'You sent a placeholder instead of the '
+                         'reply. Write the complete answer now, in plain sentences, from the '
+                         'tool results above. Do not send an ellipsis.'})
+        try:
+            reply = llm.chat(messages, provider_id=provider['id'], max_tokens=4096,
+                             temperature=0.1, timeout=180)
+        except llm.LLMError as exc:
+            return {'ok': True, 'steps': steps,
+                    'answer': 'I used %d tool calls and could not write the summary: %s'
+                              % (len(steps), exc)}
+        data = _parse(reply)
+        answer = ''
+        if data:
+            action, payload = _coerce(data)
+            if action == 'answer':
+                answer = _tidy(str(payload))
+        if _is_placeholder(answer):
+            answer = _tidy(reply)
+    if _is_placeholder(answer):
+        answer = ('I ran %d tool calls but the model kept sending a placeholder instead of '
+                  'the write-up. Run the question again, or ask for a shorter summary.'
+                  % len(steps))
+    return {'ok': True, 'answer': _clean_answer(provider, text_value, answer),
+            'steps': steps}
 
 # ------------------------------------------------------------------ subagents
 def _readonly():

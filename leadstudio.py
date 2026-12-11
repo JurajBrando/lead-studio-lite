@@ -85,6 +85,11 @@ def main(argv=None):
         return 0
 
     db.init_db()
+    from engine import page_changes
+    try:
+        page_changes.start_local_monitor()
+    except OSError as exc:
+        config.log("Could not start changedetection.io: %s" % exc)
     if args.reset_demo:
         print(demo.remove())
     if args.seed_demo:

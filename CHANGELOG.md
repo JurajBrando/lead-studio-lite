@@ -2,6 +2,15 @@
 
 ### Added
 
+- **Inbox: answer a reply right inside its thread** (`engine/replydesk.py`, `engine/server.py`,
+  `ui/app.js`, `ui/styles.css`). Opening a reply from Inbox (or a message from Sent) now ends
+  with a reply box: the subject is prefilled with `Re:`, the mailbox and recipient are named
+  above it, Ctrl+Enter sends, and a confirm comes before anything leaves. **Draft with AI** fills
+  the box from the Reply Desk's writer; sending it from here marks that draft sent instead of
+  leaving it waiting in the desk. The message goes out from the mailbox that owns the thread,
+  with `In-Reply-To` set, and passes the same quota, warmup stage and sending window as every
+  other send. Unsubscribes and bounces are refused. A thread opened from Sent with no answer yet
+  becomes a follow-up to that address. The desk's queue no longer lists replies already answered.
 - **Leads > LinkedIn data: choose where linkedin.db is saved** (`engine/leadscm.py`,
   `engine/picker.py`, `engine/server.py`, `ui/app.js`). The download panel has a **Save to
   folder** field and a **Browse...** button that opens the native folder dialog on this

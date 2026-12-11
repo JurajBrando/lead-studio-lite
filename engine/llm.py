@@ -1,4 +1,4 @@
-"""Managed LLM providers.
+﻿"""Managed LLM providers.
 
 The app used to have one AI endpoint in Settings. This turns that into a list:
 add as many providers as you like (OpenAI, Anthropic, DeepSeek, Ollama, OpenRouter
@@ -11,6 +11,7 @@ Two wire formats are supported, because the two big families differ:
 """
 import itertools
 import json
+import time
 
 from . import config, db, net
 
@@ -27,7 +28,7 @@ PRESETS = {
     "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                    "model": "", "kind": "openai"},
     "nvidia": {"label": "NVIDIA NIM", "base_url": "https://integrate.api.nvidia.com/v1",
-               "model": "nvidia/nemotron-3.5-bolt-e4b", "kind": "openai"},
+               "model": "minimaxai/minimax-m3.1-flash", "kind": "openai"},
     "custom": {"label": "Custom / self-hosted", "base_url": "", "model": "", "kind": "openai"},
 }
 
@@ -212,7 +213,7 @@ def chat(messages, provider_id=None, max_tokens=600, temperature=0.3, system=Non
                          and now - int(row.get("last_test_ts") or 0) < 1800)]
         candidates = fresh or candidates
     failure = None
-    for candidate in candidates[:max(1, int(max_tries))]:
+    for attempt, candidate in enumerate(candidates[:max(1, int(max_tries))]):
         try:
             text = _chat_once(candidate, messages, max_tokens, temperature, system, timeout)
         except (LLMError, net.NetError) as exc:
@@ -220,6 +221,9 @@ def chat(messages, provider_id=None, max_tokens=600, temperature=0.3, system=Non
             _mark(candidate, False)
             if not _retryable(exc):
                 raise
+            # A rate limit is a wait, not a dead key: back off instead of hammering it.
+            if (getattr(exc, "status", 0) or 0) == 429:
+                time.sleep(min(8.0, 1.5 * (attempt + 1)))
             continue
         _mark(candidate, True)
         return text
@@ -234,7 +238,9 @@ def _describe(exc):
         return ("The key is valid but the account has no usage credits (HTTP 402). "
                 "Add credits or a plan on ollama.com/plans, or point the pool at another key.")
     if status == 429:
-        return "Every key in the pool is rate limited (HTTP 429). Try again later."
+        return ("The provider is rate limiting right now (HTTP 429). It retried with a "
+                "backoff and still got refused - wait a minute and run it again, or lower "
+                "the number of tool steps for this task.")
     return str(exc)
 
 

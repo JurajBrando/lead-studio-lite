@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import ads, brands, chat, connectors, crawl, daily, demo, dorks, domain_sources, hf_data, hotlist, hyros_air, importer, llm, mail, manyreach_api, match, mcp_client, metricool, net, oauth, offers, operator, osint, osm, pipeline, progress, scheduler, site_read, tasks, treg, upgrades, verify, video, vault, webbrowse
 from . import window
 from . import army, hunt, radar, rail
-from . import deliver, director, replydesk
+from . import blacklist, deliver, director, formout, replydesk
 from . import (artifacts, cc_index, config, db, dnsniffer, domain_clean, find_flow, finder, instance, lead_clean,
                leadscm, live_list, mailboxes, picker, radar_brief)
 from .jobs import cc as cc_job
@@ -1185,7 +1185,10 @@ def r_inbox(q):
         where = " WHERE r.mailbox_id=?"
         args.append(mailbox)
     cls = (q.get("class") or "").strip()
-    if cls:
+    if cls == "human":
+        where += (" AND " if where else " WHERE ") + \
+                 "r.is_bounce=0 AND COALESCE(r.class,'') NOT IN ('bounce','auto_reply')"
+    elif cls:
         where += (" AND " if where else " WHERE ") + "COALESCE(r.class,'')=?"
         args.append("" if cls == "unsorted" else cls)
     rows = db.rows(
@@ -1203,6 +1206,9 @@ def r_inbox(q):
     orphans = db.scalar("SELECT COUNT(*) FROM replies WHERE mailbox_id=0")
     classes = {r["c"]: r["n"] for r in db.rows(
         "SELECT COALESCE(NULLIF(class,''),'unsorted') AS c, COUNT(*) AS n FROM replies GROUP BY c")}
+    classes["human"] = db.scalar(
+        "SELECT COUNT(*) FROM replies WHERE is_bounce=0 "
+        "AND COALESCE(class,'') NOT IN ('bounce','auto_reply')")
     return {"ok": True, "replies": rows, "mailboxes": boxes, "orphans": orphans,
             "unread": db.scalar("SELECT COUNT(*) FROM replies WHERE seen=0"), "classes": classes}
 
@@ -1346,6 +1352,14 @@ def r_thread(q):
                                                        focus.get("last_name")) if part),
                      "status": focus.get("lead_status") or ""},
             "mailbox": focus.get("mailbox_name") or "", "note": note}
+
+
+def r_thread_reply(p):
+    """Answer from the inbox itself: same thread, same mailbox, same daily quota."""
+    with pipeline.SEND_LOCK:
+        return replydesk.answer(int(p.get("reply_id") or 0), int(p.get("send_id") or 0),
+                                p.get("subject") or "", p.get("body") or "",
+                                int(p.get("draft_id") or 0))
 
 
 def r_inbox_seen(p):
@@ -2633,6 +2647,40 @@ def r_army_suppress(p):
     return army.suppress(p.get("kind") or "domain", p.get("value") or "", p.get("reason") or "blocked by hand")
 
 
+# ------------------------------------------------------------------ blacklist
+def r_blacklist(q=None):
+    return blacklist.state(q or {})
+
+
+def r_blacklist_add(p):
+    return blacklist.add(p.get("address") or p.get("email") or "", p.get("reason") or "", "manual")
+
+
+def r_blacklist_remove(p):
+    return blacklist.remove(p.get("address") or p.get("email") or "")
+
+
+def r_blacklist_sweep(p=None):
+    return blacklist.sweep(int((p or {}).get("limit") or 2000))
+
+
+# ------------------------------------------------------------- form outreach
+def r_formout(q=None):
+    out = formout.state()
+    out["ok"] = True
+    out["targets"] = formout.queue(int((q or {}).get("limit") or 60))
+    out["sends"] = formout.sends(30)
+    return out
+
+
+def r_formout_preview(p):
+    return formout.preview(p.get("domain") or "", p.get("lang") or "")
+
+
+def r_formout_send(p):
+    return formout.send_one(p.get("domain") or "", bool(p.get("confirm")), p.get("lang") or "")
+
+
 # ------------------------------------------------------------------ desks
 def r_deliver_state(q=None):
     return deliver.state(int((q or {}).get("limit") or 40))
@@ -2735,6 +2783,8 @@ ROUTES_GET = {
     "/api/leads": r_leads,
     "/api/enrollments": r_enrollments,
     "/api/inbox": r_inbox,
+    "/api/blacklist": r_blacklist,
+    "/api/formout": r_formout,
     "/api/sends": r_sends,
     "/api/thread": r_thread,
     "/api/events": r_events,
@@ -2846,6 +2896,11 @@ ROUTES_POST = {
     "/api/army/replies/sort": r_army_replies_sort,
     "/api/army/reply/class": r_army_reply_class,
     "/api/army/suppress": r_army_suppress,
+    "/api/blacklist/add": r_blacklist_add,
+    "/api/blacklist/remove": r_blacklist_remove,
+    "/api/blacklist/sweep": r_blacklist_sweep,
+    "/api/formout/preview": r_formout_preview,
+    "/api/formout/send": r_formout_send,
     "/api/lead/save": r_lead_save,
     "/api/lead/delete": r_lead_delete,
     "/api/lead/restore": r_lead_restore,
@@ -2894,6 +2949,7 @@ ROUTES_POST = {
     "/api/mailbox/dns": r_box_dns_check,
     "/api/inbox/sync": r_inbox_sync,
     "/api/inbox/seen": r_inbox_seen,
+    "/api/thread/reply": r_thread_reply,
     "/api/settings/save": r_settings_save,
     "/api/wipe": r_wipe,
     "/api/demo/seed": lambda p: demo.seed(),
@@ -2971,6 +3027,10 @@ def inbox_loop(stop_event):
                 res["sorted"] = army.sort_replies()
             except Exception as e:
                 config.log("reply sorting failed: %s" % e)
+            try:
+                res["blacklist"] = blacklist.sweep(500)
+            except Exception as e:
+                config.log("blacklist sweep failed: %s" % e)
             with WORKER_LOCK:
                 WORKER["last_sync"] = int(last_sync)
                 WORKER["last_sync_result"] = res
@@ -3370,6 +3430,12 @@ def serve(port=None, open_browser=True, window=False, tray=True):
             _open_browser(url)
         return
     db.init_db()
+    def _blacklist_sweep():
+        try:
+            blacklist.sweep()
+        except Exception as exc:                   # noqa: BLE001 - never block startup
+            config.log("blacklist sweep failed: %s" % exc)
+    threading.Thread(target=_blacklist_sweep, name="blacklist-sweep", daemon=True).start()
     net.set_contact(config.load_settings().get("contact_email"))
     scheduler.start()
     port = int(port or config.DEFAULT_PORT)

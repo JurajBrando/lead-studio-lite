@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import config, db, deliver, mail
+from . import blacklist, config, db, deliver, mail
 
 MAX_PER_TICK = 1          # the worker sends at most one email per tick
 MAX_SEND_ATTEMPTS = 3     # then the enrollment is paused instead of hammering the server
@@ -544,11 +544,7 @@ def sync_inbox(box_id=0, days=14):
             # plain "unsubscribe" reply) is not a sales reply: suppress, never re-enrol.
             if not is_bounce and lead and UNSUB_SUBJECT_RX.search(m["subject"] or ""):
                 counters["unsubscribes"] += 1
-                db.update("leads", lead["id"], {"status": "unsubscribed", "updated_ts": ts})
-                db.add_suppression(lead["email"], "unsubscribe email")
-                db.execute("UPDATE enrollments SET status='unsubscribed', finished_ts=? "
-                           "WHERE lead_id=? AND status='running'", (ts, lead["id"]))
-                db.event("unsubscribe", "%s asked to be removed by email" % lead["email"])
+                blacklist.add(lead["email"], "unsubscribe email", "subject")
                 continue
             reply_id = db.insert("replies", {
                 "lead_id": lead["id"] if lead else 0, "mailbox_id": box["id"],
@@ -634,12 +630,7 @@ def unsubscribe(token):
     lead = db.one("SELECT * FROM leads WHERE id=?", (send["lead_id"],))
     if not lead:
         return False
-    ts = db.now()
-    db.update("leads", lead["id"], {"status": "unsubscribed", "updated_ts": ts})
-    db.add_suppression(lead["email"], "unsubscribe link")
-    db.execute("UPDATE enrollments SET status='unsubscribed', finished_ts=? "
-               "WHERE lead_id=? AND status='running'", (ts, lead["id"]))
-    db.event("unsubscribe", lead["email"])
+    blacklist.add(lead["email"], "unsubscribe link", "link")
     return True
 
 

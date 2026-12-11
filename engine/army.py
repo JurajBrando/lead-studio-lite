@@ -1670,7 +1670,8 @@ def apply_reply(reply, cls):
     elif cls == "unsub":
         addr = reply.get("from_email") or (lead or {}).get("email", "")
         if addr:
-            suppress("email", addr, "unsubscribed")
+            from . import blacklist
+            blacklist.add(addr, "unsubscribe reply #%s" % reply.get("id"), "reply")
         if lead:
             db.update("leads", lid, {"status": "unsubscribed", "updated_ts": now})
         if sid:
