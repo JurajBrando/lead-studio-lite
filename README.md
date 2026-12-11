@@ -139,10 +139,12 @@ inbox permissions, or anyone looking for a managed data vendor.
 
 ## Download and run
 
-### Option A — from this repository
+### Option A — Python source (Recommended, Free)
+
+**Requires Python 3.9+** — download free from [python.org](https://www.python.org/downloads/)
 
 ```bash
-git clone https://github.com/<your-account>/lead-studio-lite.git
+git clone https://github.com/JurajBrando/lead-studio-lite.git
 cd lead-studio-lite
 ```
 
@@ -154,13 +156,17 @@ headless. Keep the console window open; closing it stops the app.
 Nothing to install: the app is standard-library Python only. Optional extras: `pywebview` (own
 window), `openpyxl` (Excel import), `pyarrow`/`duckdb` (Parquet and DuckDB import/export).
 
-### Option B — the standalone `.exe`
+**This is the recommended way to run Lead Studio Lite** — no code signing required, updates are instant, and the code is fully transparent.
+
+### Option B — the standalone `.exe` (Advanced)
 
 Every tagged release attaches `LeadStudio.exe` (and a zip with this README, the docs and the
 executable). No Python needed — put it in its own folder and run it; it creates a `data` folder next
 to itself.
 
-> Windows SmartScreen may warn about an unsigned executable: *More info → Run anyway*.
+> ⚠️ **Windows SmartScreen may warn** about an unsigned executable: *More info → Run anyway*.
+>
+> The `.exe` is unsigned to avoid yearly code signing certificate costs. If you prefer to avoid SmartScreen warnings, use the Python source (Option A) instead.
 
 ### Option C — build it yourself
 
