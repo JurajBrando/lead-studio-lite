@@ -3435,6 +3435,8 @@
         '<div class="spacer"></div>' + (o.commission ?
           '<span class="badge grey">' + h(o.commission) + '</span>' : '') + '</div>' +
         '<div class="small muted" style="min-height:34px">' + h((o.description || '').slice(0, 140)) + '</div>' +
+        (o.free ? '<div class="small" style="margin-top:8px"><strong>' + h(o.free) + '</strong></div>' : '') +
+        (o.terms ? '<div class="small dim" style="margin-top:4px">' + h(o.terms) + '</div>' : '') +
         '<div style="margin:10px 0 12px">' + (o.url ?
           '<a class="btn primary big" href="' + h(o.url) + '" target="_blank" rel="noopener sponsored">Visit ' +
           h(host) + ' &rarr;</a>' :
@@ -3460,6 +3462,8 @@
       body: '<div class="callout"><strong>' + h(o.name) + '</strong> - ' + h(o.category || 'other') +
         (o.commission ? ' - ' + h(o.commission) : '') + '</div>' +
         '<p class="small">' + h(o.description || 'No description in the pack.') + '</p>' +
+        (o.free ? '<div class="field"><label>Free option</label>' + h(o.free) + '</div>' : '') +
+        (o.terms ? '<div class="field"><label>Terms</label>' + h(o.terms) + '</div>' : '') +
         '<div class="field"><label>Where to sign up</label>' +
         (o.url ? '<a href="' + h(o.url) + '" target="_blank" rel="noopener sponsored">' + h(o.url) + '</a>' :
           '<span class="dim">not set</span>') + '</div>' +

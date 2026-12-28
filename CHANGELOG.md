@@ -2,6 +2,8 @@
 
 ### Added
 
+- **Upgrades: 15 more tools, and what is free on each** (`engine/upgrades.py`, `ui/app.js`). Every
+  card now shows the free plan, trial or credits, and the main limit or cost behind it.
 - **Inbox: answer a reply right inside its thread** (`engine/replydesk.py`, `engine/server.py`,
   `ui/app.js`, `ui/styles.css`). Opening a reply from Inbox (or a message from Sent) now ends
   with a reply box: the subject is prefilled with `Re:`, the mailbox and recipient are named
