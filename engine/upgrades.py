@@ -443,6 +443,16 @@ SHELF = (
         "free": "30-day trial with $5 of credit, then a limited Free plan",
         "terms": "Free services sleep when idle, with strict CPU, memory and storage limits.",
     },
+    {
+        "name": "Bazzly - Reddit marketing for SaaS",
+        "category": "outreach",
+        "affiliate_url": "https://bazzly.ai/?atp=Juraj",
+        "keywords": "reddit, saas, community, marketing, outreach, buying intent",
+        "description": "Finds Reddit threads where buyers ask for recommendations and drafts replies with AI; post from your own account via its extension.",
+        "commission": "affiliate programme",
+        "free": "7-day trial with 5 credits",
+        "terms": "Card required for the trial; no free plan. Paid is $199/mo per project (170 credits). Warmed-account posting and upvotes are optional paid features - check subreddit and platform rules before using them.",
+    },
 )
 
 
