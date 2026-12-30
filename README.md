@@ -100,7 +100,7 @@ inbox permissions, or anyone looking for a managed data vendor.
 - **Offers & affiliate links** — add the tools you resell (accounting, ads, social, referrals) with
   their link, keywords and pitch template; leads are matched to the right offer and the email is
   drafted with your link in it. Per-offer connections (link / API key / MCP / webhook), generated
-  offer pages with an affiliate disclosure, and a hard-coded, read-only Upgrades shelf of 44
+  offer pages with an affiliate disclosure, and a hard-coded, read-only Upgrades shelf of 45
   affiliate tools that survives a database reset.
   See [docs/OFFERS.md](docs/OFFERS.md).
 - **Bring your own LLM** — OpenAI, Anthropic (Claude), DeepSeek, Ollama or any OpenAI-compatible
